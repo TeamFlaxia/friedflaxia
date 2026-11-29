@@ -1,7 +1,8 @@
 use friedflaxia_core::gguf::{Gguf, TensorType};
 use friedflaxia_core::models::dllm::{
-    DenoiseStepOutput, DenoiseTopKOutput, DllmConfig, DllmModel, DllmSession, denoise_step,
-    denoise_step_with_lora, denoise_topk, denoise_topk_with_lora, hidden_at, hidden_at_with_lora,
+    DenoiseStepOutput, DenoiseTopKOutput, DllmConfig, DllmModel, DllmSession, PrefixCache,
+    denoise_step, denoise_step_with_lora, denoise_topk, denoise_topk_with_lora,
+    denoise_topk_with_session_cache_timed, hidden_at, hidden_at_with_lora,
 };
 use friedflaxia_core::models::lora::{LoraModel, LoraModule};
 use friedflaxia_core::simd;
@@ -1666,4 +1667,141 @@ fn real_dllm_matches_pytorch_reference() {
             "position {position}: only {overlap}/{top_k} candidates agree with PyTorch: {row:?} vs {reference:?}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// PHASE 1: streaming small-k top-k, all-zero adapter skip, host-owned cache.
+// ---------------------------------------------------------------------------
+
+/// A tiny model with a vocabulary larger than one streaming chunk, so the
+/// top-8 path really has to fold several projections into one heap/stat set.
+fn build_wide_model(vocab: usize) -> Vec<u8> {
+    let dims = ModelDims::SIMPLE;
+    let mut specs = model_specs(dims, false, true);
+    for spec in &mut specs {
+        if spec.name == "token_embd.weight" || spec.name == "output.weight" {
+            let seed = if spec.name.starts_with("token") {
+                1
+            } else {
+                900
+            };
+            spec.dims[1] = vocab as u64;
+            spec.values = pseudo_weights(dims.n_embd * vocab, seed);
+        }
+    }
+    build_gguf(specs, dims)
+}
+
+#[test]
+fn streaming_topk_matches_the_full_logits_path() {
+    let _simd_guard = CACHE_SIMD_LOCK.lock().unwrap();
+    // 1100 rows => three 512-row chunks (the streaming path is exercised).
+    let bytes = build_wide_model(1100);
+    let gguf = Gguf::parse(&bytes).expect("parse wide dLLM");
+    let tokens = [1, 2, 3, 4];
+    let positions = [2, 3];
+    let block = (2, 4);
+    let full = denoise_step(&gguf, &bytes, &tokens, &positions, block).expect("full logits");
+    let top = denoise_topk(&gguf, &bytes, &tokens, &positions, block, 8).expect("streaming");
+
+    assert_eq!(top.vocab_size, 1100);
+    assert_eq!(top.top_k, 8);
+    assert_eq!(top.token_ids.len(), 2 * 8);
+    assert_eq!(top.probabilities.len(), 2 * 8);
+    for (row_index, row) in full.logits.chunks_exact(1100).enumerate() {
+        let mut expected: Vec<usize> = (0..1100).collect();
+        expected.sort_by(|a, b| row[*b].total_cmp(&row[*a]).then_with(|| a.cmp(b)));
+        let ids = &top.token_ids[row_index * 8..(row_index + 1) * 8];
+        for (index, id) in ids.iter().enumerate() {
+            assert_eq!(*id as usize, expected[index]);
+        }
+        let probabilities = &top.probabilities[row_index * 8..(row_index + 1) * 8];
+        assert!(probabilities.windows(2).all(|pair| pair[0] >= pair[1]));
+        assert!(
+            (probabilities[0] - full.confidence[row_index]).abs() < 1e-4,
+            "confidence differs from the full-logits path"
+        );
+        let mut sum = 0.0f32;
+        for value in row {
+            sum += (*value - row[expected[0]]).exp();
+        }
+        for (offset, value) in probabilities.iter().enumerate() {
+            let expected_probability = (row[expected[offset]] - row[expected[0]]).exp() / sum;
+            assert!((*value - expected_probability).abs() < 1e-4);
+        }
+    }
+}
+
+/// Both A and B zero, i.e. a genuine no-op adapter (as published for e0..e7).
+fn build_all_zero_lora() -> Vec<u8> {
+    let mut metadata = Vec::new();
+    put_kv_u32(&mut metadata, "general.alignment", ALIGNMENT as u32);
+    put_kv_string(&mut metadata, "general.architecture", "qwen3-dllm-lora");
+    put_kv_u32(&mut metadata, "qwen3-dllm-lora.rank", 2);
+    put_kv_f32(&mut metadata, "qwen3-dllm-lora.alpha", 4.0);
+    let mut specs = vec![matrix("blk.0.attn_q.lora_a.weight", 8, 2, 0)];
+    specs.push(matrix("blk.0.attn_q.lora_b.weight", 2, 8, 0));
+    for spec in &mut specs {
+        spec.values.fill(0.0);
+    }
+    write_gguf(specs, metadata, 4)
+}
+
+#[test]
+fn all_zero_adapter_is_flagged_and_skipped() {
+    let _simd_guard = CACHE_SIMD_LOCK.lock().unwrap();
+    let bytes = build_model(false);
+    let gguf = Gguf::parse(&bytes).expect("parse tiny dLLM");
+    let config = base_config(&bytes);
+    let tokens = [1, 2, 3, 4];
+    let positions = [2, 3];
+    let block = (2, 4);
+
+    let zero = lora_from(build_all_zero_lora(), &config);
+    assert!(zero.is_zero());
+    assert_eq!(zero.pair_count(), 1);
+    let base = denoise_step(&gguf, &bytes, &tokens, &positions, block).expect("base");
+    let adapted = denoise_step_with_lora(&gguf, &bytes, &tokens, &positions, block, Some(&zero))
+        .expect("zero adapter");
+    assert_bit_exact(&base.logits, &adapted.logits);
+    assert_bit_exact(&base.confidence, &adapted.confidence);
+
+    let nonzero = lora_from(build_lora(0, 2, 2, 4.0, false, false), &config);
+    assert!(!nonzero.is_zero());
+}
+
+#[test]
+fn host_owned_session_cache_reuses_committed_prefix() {
+    let _simd_guard = CACHE_SIMD_LOCK.lock().unwrap();
+    let bytes = build_hardened_model();
+    let gguf = Gguf::parse(&bytes).expect("parse hardened dLLM");
+    let tokens = [1, 2, 3, 4, 0, 1, 2, 3];
+    let positions = [3, 4];
+    let block = (3, 5);
+    let mut cache: Option<PrefixCache> = None;
+
+    let (first, timings) = denoise_topk_with_session_cache_timed(
+        &gguf, &bytes, &tokens, &positions, block, 8, None, &mut cache,
+    )
+    .expect("first step");
+    assert!(timings.forward_ms >= 0.0);
+    assert!(cache.is_some());
+    let oracle = denoise_topk(&gguf, &bytes, &tokens, &positions, block, 8).expect("oracle");
+    assert_eq!(first.token_ids, oracle.token_ids);
+
+    // A second round on the same canvas takes the warm prefix path and must
+    // still agree with the uncached oracle.
+    let (second, _) = denoise_topk_with_session_cache_timed(
+        &gguf, &bytes, &tokens, &positions, block, 8, None, &mut cache,
+    )
+    .expect("warm step");
+    assert_eq!(second.token_ids, oracle.token_ids);
+
+    // Invalidation (a version change in the host) drops the prefix.
+    cache = None;
+    let (third, _) = denoise_topk_with_session_cache_timed(
+        &gguf, &bytes, &tokens, &positions, block, 8, None, &mut cache,
+    )
+    .expect("cold step");
+    assert_eq!(third.token_ids, oracle.token_ids);
 }

@@ -19,7 +19,7 @@
 // `DllmConfig` for shape validation. The cycle is type-only; keep it that way.
 use super::ModelError;
 use super::dllm::DllmConfig;
-use crate::gguf::{Gguf, ModelConfig, TensorInfo};
+use crate::gguf::{Gguf, ModelConfig, TensorInfo, TensorType};
 use crate::tensor::TensorView;
 use std::collections::HashMap;
 
@@ -123,6 +123,10 @@ pub struct LoraModel {
     expert: Option<String>,
     layers: Vec<Layer>,
     pair_count: usize,
+    /// True when every `lora_a`/`lora_b` tensor was all zero at load time.
+    /// Such an adapter is a true no-op, so the forward pass skips all of its
+    /// projections instead of multiplying zero matrices at every layer.
+    is_zero: bool,
 }
 
 impl LoraModel {
@@ -194,6 +198,7 @@ impl LoraModel {
         let data_offset = gguf.data_offset();
         let mut layers = Vec::with_capacity(base.n_layer);
         let mut pair_count = 0usize;
+        let mut all_zero = true;
         for layer in 0..base.n_layer {
             let mut pairs: [Option<Pair>; 7] = std::array::from_fn(|_| None);
             for module in LoraModule::ALL {
@@ -205,6 +210,9 @@ impl LoraModel {
                         let a = resolve(&gguf, &bytes, data_offset, a_name)?;
                         let b = resolve(&gguf, &bytes, data_offset, b_name)?;
                         check_pair(&a, &b, module, rank, base)?;
+                        if !resolved_is_zero(&a, &bytes) || !resolved_is_zero(&b, &bytes) {
+                            all_zero = false;
+                        }
                         pairs[module.index()] = Some(Pair { a, b });
                         pair_count += 1;
                     }
@@ -230,6 +238,7 @@ impl LoraModel {
             expert,
             layers,
             pair_count,
+            is_zero: all_zero,
         })
     }
 
@@ -250,6 +259,11 @@ impl LoraModel {
         self.pair_count
     }
 
+    /// Whether every A/B tensor was zero at load time (a true no-op adapter).
+    pub fn is_zero(&self) -> bool {
+        self.is_zero
+    }
+
     /// Add `scale * B (A input)` to an already-computed base projection.
     ///
     /// `out` is row-major `[n][out_dim]` and `input` is `[n][in_dim]`.
@@ -261,6 +275,9 @@ impl LoraModel {
         n: usize,
         out: &mut [f32],
     ) -> Result<(), ModelError> {
+        if self.is_zero {
+            return Ok(());
+        }
         let Some(pair) = self
             .layers
             .get(layer)
@@ -323,6 +340,26 @@ fn resolve(
         )));
     }
     Ok(Resolved { info, start, len })
+}
+
+/// Whether a resolved tensor holds only zeros. F32/BF16 can be checked on the
+/// encoded bytes directly; quantized formats are dequantized row by row. A
+/// format without a row reader is treated as non-zero so a no-op is never
+/// assumed when it cannot be proven.
+fn resolved_is_zero(resolved: &Resolved, bytes: &[u8]) -> bool {
+    let view = resolved.view(bytes);
+    match view.info.tensor_type {
+        TensorType::F32 | TensorType::BF16 => view.bytes.iter().all(|byte| *byte == 0),
+        TensorType::Q4_0 | TensorType::Q8_0 | TensorType::Q6K => {
+            let rows = view.rows();
+            (0..rows).all(|row| {
+                view.row_vec(row)
+                    .map(|values| values.iter().all(|value| *value == 0.0))
+                    .unwrap_or(false)
+            })
+        }
+        _ => false,
+    }
 }
 
 fn info_dim(info: &TensorInfo, index: usize) -> Result<usize, ModelError> {

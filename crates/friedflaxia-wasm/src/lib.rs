@@ -9,8 +9,10 @@ use friedflaxia_core::models::d1_audio::encode_audio as encode_d1_audio;
 use friedflaxia_core::models::d1_vision::encode_image as encode_d1_image;
 use friedflaxia_core::models::d1omni::{decision_logits, decision_logits_with_prefix};
 use friedflaxia_core::models::dllm::{
-    DenoiseStepOutput, DenoiseTopKOutput, DllmConfig, denoise_step_with_lora as dllm_denoise_step,
-    denoise_topk_with_lora as dllm_denoise_topk,
+    DenoiseStepOutput, DenoiseTimings, DenoiseTopKOutput, DllmConfig, PrefixCache,
+    denoise_step_with_lora as dllm_denoise_step, denoise_topk_with_lora as dllm_denoise_topk,
+    denoise_topk_with_lora_timed as dllm_denoise_topk_timed,
+    denoise_topk_with_session_cache_timed as dllm_denoise_topk_session,
 };
 use friedflaxia_core::models::embeddinggemma::{embed_text, embed_text_with_features};
 use friedflaxia_core::models::gemma_audio::encode_audio;
@@ -332,6 +334,30 @@ impl Engine {
         .map_err(|error| EngineError::new(error.to_string()))
     }
 
+    /// One denoising step with per-stage timings (used by the host latency log).
+    #[allow(clippy::too_many_arguments)]
+    pub fn denoise_topk_timed(
+        &self,
+        tokens: &[u32],
+        positions: &[usize],
+        block: (usize, usize),
+        top_k: usize,
+    ) -> Result<(DenoiseTopKOutput, DenoiseTimings), EngineError> {
+        if self.kind != ModelKind::Dllm {
+            return Err(EngineError::new("model is not qwen3-dllm"));
+        }
+        dllm_denoise_topk_timed(
+            &self.gguf,
+            &self.bytes,
+            tokens,
+            positions,
+            block,
+            top_k,
+            self.lora.as_ref(),
+        )
+        .map_err(|error| EngineError::new(error.to_string()))
+    }
+
     /// NudeNet detections as flattened `[x1, y1, x2, y2, score, label]` rows.
     pub fn detect_nudenet(
         &self,
@@ -588,9 +614,9 @@ impl Model {
         top_k: u32,
     ) -> Result<JsValue, JsValue> {
         let positions_usize: Vec<usize> = positions.iter().map(|value| *value as usize).collect();
-        let out = self
+        let (out, timings) = self
             .engine
-            .denoise_topk(
+            .denoise_topk_timed(
                 tokens,
                 &positions_usize,
                 (block_start as usize, block_end as usize),
@@ -634,6 +660,7 @@ impl Model {
             &JsValue::from_str("topK"),
             &JsValue::from_f64(k as f64),
         )?;
+        set_timings(&object, timings)?;
         Ok(object.into())
     }
 
@@ -693,6 +720,112 @@ impl Model {
         self.engine
             .detect_nudenet(input, top_k, iou_threshold, score_threshold)
             .map_err(js_error)
+    }
+}
+
+/// Reusable dLLM denoise session.
+///
+/// The committed causal prefix/KV cache lives in this handle rather than in
+/// the model, so a host can keep one session per canvas/baseVersion and reuse
+/// it across denoise rounds instead of forwarding the whole 512-token context
+/// on every step. Pass the same `Model` on every call; switching the model or
+/// canvas version requires a fresh session (or `clear()`).
+#[wasm_bindgen]
+pub struct DllmSession {
+    cache: Option<PrefixCache>,
+}
+
+#[wasm_bindgen]
+impl DllmSession {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> DllmSession {
+        Self { cache: None }
+    }
+
+    /// Drop every committed prefix row. Call this when the canvas version or
+    /// base model changes.
+    pub fn clear(&mut self) {
+        self.cache = None;
+    }
+
+    /// Number of committed causal prefix positions (0 before the first step).
+    #[wasm_bindgen(js_name = prefixLen)]
+    pub fn prefix_len(&self) -> usize {
+        self.cache.as_ref().map_or(0, PrefixCache::prefix_len)
+    }
+
+    /// Top-k candidates for one denoise step, reusing the committed prefix.
+    ///
+    /// Returns the same object shape as `Model.denoise_topk`, including the
+    /// `timing` diagnostics used by the host latency log.
+    #[wasm_bindgen(js_name = denoiseTopK)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn denoise_topk(
+        &mut self,
+        model: &Model,
+        tokens: &[u32],
+        positions: &[u32],
+        block_start: u32,
+        block_end: u32,
+        top_k: u32,
+    ) -> Result<JsValue, JsValue> {
+        let model_kind = model.engine.kind;
+        if model_kind != ModelKind::Dllm {
+            return Err(js_error("model is not qwen3-dllm"));
+        }
+        let positions_usize: Vec<usize> = positions.iter().map(|value| *value as usize).collect();
+        let (out, timings) = dllm_denoise_topk_session(
+            &model.engine.gguf,
+            &model.engine.bytes,
+            tokens,
+            &positions_usize,
+            (block_start as usize, block_end as usize),
+            top_k as usize,
+            model.engine.lora.as_ref(),
+            &mut self.cache,
+        )
+        .map_err(js_error)?;
+        let k = out.top_k;
+        let positions_out: Vec<u32> = out.positions.iter().map(|value| *value as u32).collect();
+        let object = js_sys::Object::new();
+        js_sys::Reflect::set(
+            &object,
+            &JsValue::from_str("positions"),
+            &JsValue::from(js_sys::Uint32Array::from(positions_out.as_slice())),
+        )?;
+        js_sys::Reflect::set(
+            &object,
+            &JsValue::from_str("tokenIds"),
+            &JsValue::from(js_sys::Uint32Array::from(out.token_ids.as_slice())),
+        )?;
+        js_sys::Reflect::set(
+            &object,
+            &JsValue::from_str("probabilities"),
+            &JsValue::from(js_sys::Float32Array::from(out.probabilities.as_slice())),
+        )?;
+        js_sys::Reflect::set(
+            &object,
+            &JsValue::from_str("confidence"),
+            &JsValue::from(js_sys::Float32Array::from(out.confidence.as_slice())),
+        )?;
+        js_sys::Reflect::set(
+            &object,
+            &JsValue::from_str("vocabSize"),
+            &JsValue::from_f64(out.vocab_size as f64),
+        )?;
+        js_sys::Reflect::set(
+            &object,
+            &JsValue::from_str("topK"),
+            &JsValue::from_f64(k as f64),
+        )?;
+        set_timings(&object, timings)?;
+        Ok(object.into())
+    }
+}
+
+impl Default for DllmSession {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -937,6 +1070,22 @@ impl D1MultimodalModel {
 #[wasm_bindgen]
 pub fn set_simd_enabled(enabled: bool) {
     friedflaxia_core::simd::set_enabled(enabled);
+}
+
+/// Attach `timing: { forwardMs, logitsMs, topkMs, totalMs }` to a denoise
+/// result. Additive only: the existing output fields are untouched.
+fn set_timings(object: &js_sys::Object, timings: DenoiseTimings) -> Result<(), JsValue> {
+    let timing = js_sys::Object::new();
+    for (name, value) in [
+        ("forwardMs", timings.forward_ms),
+        ("logitsMs", timings.logits_ms),
+        ("topkMs", timings.topk_ms),
+        ("totalMs", timings.total_ms()),
+    ] {
+        js_sys::Reflect::set(&timing, &JsValue::from_str(name), &JsValue::from_f64(value))?;
+    }
+    js_sys::Reflect::set(object, &JsValue::from_str("timing"), &JsValue::from(timing))?;
+    Ok(())
 }
 
 fn js_error(error: impl fmt::Display) -> JsValue {

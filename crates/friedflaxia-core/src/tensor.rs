@@ -95,6 +95,49 @@ impl<'a> TensorView<'a> {
         Ok(out)
     }
 
+    /// Batched product against a contiguous range of weight rows.
+    ///
+    /// Returns `[n_tokens][row_end - row_start]` and streams only that slice of
+    /// the weight matrix. The per-row byte stride is derived from the encoded
+    /// length, so every quant format with whole aligned rows is supported
+    /// without a type-specific copy. Callers use this to keep a small top-k
+    /// projection bounded instead of materializing `positions × vocab` logits.
+    pub fn matmul_range(
+        &self,
+        inputs: &[f32],
+        n_tokens: usize,
+        row_start: usize,
+        row_end: usize,
+    ) -> Result<Vec<f32>, TensorError> {
+        let rows = self.rows();
+        if row_start > row_end || row_end > rows {
+            return Err(TensorError::Shape {
+                tensor: self.info.name.clone(),
+                expected: rows,
+                actual: row_end,
+            });
+        }
+        let len = self
+            .info
+            .byte_len()
+            .ok_or(TensorError::UnsupportedType(self.info.tensor_type))?;
+        let stride = len / rows;
+        if stride * rows != len || stride == 0 {
+            return Err(TensorError::Shape {
+                tensor: self.info.name.clone(),
+                expected: len,
+                actual: stride * rows,
+            });
+        }
+        let mut info = self.info.clone();
+        info.dims[1] = (row_end - row_start) as u64;
+        let view = TensorView {
+            info: &info,
+            bytes: &self.bytes[row_start * stride..row_end * stride],
+        };
+        view.matmul(inputs, n_tokens)
+    }
+
     /// Read one row of a matrix (or the whole 1-D tensor) as f32.
     pub fn row_vec(&self, row: usize) -> Result<Vec<f32>, TensorError> {
         let rows = self.rows();

@@ -21,6 +21,7 @@ use crate::ops::{rms_norm, rms_norm_batch, rope_neox_inplace, silu, softmax_in_p
 use crate::tensor::{TensorView, tensor};
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashSet};
+use std::time::Instant;
 
 /// Architecture string used by Theia's pinned dLLM GGUFs.
 pub const DLLM_ARCHITECTURE: &str = "qwen3-dllm";
@@ -133,6 +134,21 @@ pub struct DenoiseStepOutput {
     pub positions: Vec<usize>,
     /// Max softmax probability per position.
     pub confidence: Vec<f32>,
+}
+
+/// Stage timings for one top-k denoise. Used by hosts for the latency gate;
+/// the denoise output shape is unchanged by instrumentation.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DenoiseTimings {
+    pub forward_ms: f64,
+    pub logits_ms: f64,
+    pub topk_ms: f64,
+}
+
+impl DenoiseTimings {
+    pub fn total_ms(&self) -> f64 {
+        self.forward_ms + self.logits_ms + self.topk_ms
+    }
 }
 
 /// Sparse candidates for the requested positions, suitable for delta merging.
@@ -292,7 +308,7 @@ impl<'a> DllmModel<'a> {
 /// post-RoPE rows of every layer for the same positions. Only positions that
 /// were computed causally (strictly before their step's block start) are kept.
 #[derive(Debug, Clone)]
-struct PrefixCache {
+pub struct PrefixCache {
     tokens: Vec<u32>,
     hidden: Vec<f32>,
     k: Vec<Vec<f32>>,
@@ -313,7 +329,7 @@ impl PrefixCache {
         }
     }
 
-    fn prefix_len(&self) -> usize {
+    pub fn prefix_len(&self) -> usize {
         self.tokens.len()
     }
 }
@@ -367,6 +383,30 @@ impl<'a> DllmSession<'a> {
             bound_lora: lora,
             cache,
         })
+    }
+
+    /// Rebuild a session around an already-owned cache. Lets a long-lived host
+    /// (e.g. the wasm binding) keep the prefix outside the borrowed model while
+    /// every fallible step still runs through this type's validation and commit.
+    pub fn with_cache(
+        gguf: &'a Gguf,
+        file: &'a [u8],
+        cache: PrefixCache,
+        lora: Option<&'a LoraModel>,
+    ) -> Result<Self, ModelError> {
+        let config = DllmConfig::from_gguf(gguf)?;
+        Ok(Self {
+            gguf,
+            file,
+            config,
+            bound_lora: lora,
+            cache,
+        })
+    }
+
+    /// Hand the committed prefix back to the host.
+    pub fn into_cache(self) -> PrefixCache {
+        self.cache
     }
 
     pub fn config(&self) -> &DllmConfig {
@@ -454,10 +494,25 @@ impl<'a> DllmSession<'a> {
         top_k: usize,
         lora: Option<&LoraModel>,
     ) -> Result<DenoiseTopKOutput, ModelError> {
+        self.denoise_topk_with_lora_timed(tokens, positions, block, top_k, lora)
+            .map(|(output, _)| output)
+    }
+
+    /// [`DllmSession::denoise_topk_with_lora`] with per-stage timings.
+    #[allow(clippy::too_many_arguments)]
+    pub fn denoise_topk_with_lora_timed(
+        &mut self,
+        tokens: &[u32],
+        positions: &[usize],
+        block: (usize, usize),
+        top_k: usize,
+        lora: Option<&LoraModel>,
+    ) -> Result<(DenoiseTopKOutput, DenoiseTimings), ModelError> {
         if top_k == 0 {
             return Err(ModelError::Invalid("top_k must be at least 1"));
         }
         validate_input(&self.config, tokens, positions, block)?;
+        let forward_started = Instant::now();
         let prefix = self.effective_prefix_len(tokens, block, lora);
         let rows = forward_hidden_cached(
             self.gguf,
@@ -469,36 +524,24 @@ impl<'a> DllmSession<'a> {
             &self.cache,
             prefix,
         )?;
-        let logits = projected_logits(self.gguf, self.file, &self.config, &rows.hidden, positions)?;
-        let vocab_size = self.config.vocab_size;
-        let k = top_k.min(vocab_size);
-        let mut token_ids = Vec::with_capacity(positions.len() * k);
-        let mut probabilities = Vec::with_capacity(positions.len() * k);
-        let mut confidence = Vec::with_capacity(positions.len());
-
-        for row in logits.chunks_exact(vocab_size) {
-            let (max, sum) = softmax_stats(row);
-            confidence.push(if sum > 0.0 { 1.0 / sum } else { 0.0 });
-            for index in top_k_indices(row, k) {
-                token_ids.push(index as u32);
-                probabilities.push(if sum > 0.0 {
-                    (score(row, index) - max).exp() / sum
-                } else {
-                    0.0
-                });
-            }
-        }
-
-        let output = DenoiseTopKOutput {
-            positions: positions.to_vec(),
-            token_ids,
-            probabilities,
-            confidence,
-            vocab_size,
-            top_k: k,
-        };
+        let forward_ms = forward_started.elapsed().as_secs_f64() * 1000.0;
+        let (output, logits_ms, topk_ms) = topk_from_hidden(
+            self.gguf,
+            self.file,
+            &self.config,
+            &rows.hidden,
+            positions,
+            top_k,
+        )?;
         self.commit(tokens, block, lora, prefix, &rows);
-        Ok(output)
+        Ok((
+            output,
+            DenoiseTimings {
+                forward_ms,
+                logits_ms,
+                topk_ms,
+            },
+        ))
     }
 
     /// Largest prefix that can safely be reused for this step. A changed
@@ -654,22 +697,109 @@ pub fn denoise_topk_with_lora(
     top_k: usize,
     lora: Option<&LoraModel>,
 ) -> Result<DenoiseTopKOutput, ModelError> {
+    denoise_topk_with_lora_timed(gguf, file, tokens, positions, block, top_k, lora)
+        .map(|(output, _)| output)
+}
+
+/// [`denoise_topk_with_lora`] plus per-stage timings for latency diagnostics.
+#[allow(clippy::too_many_arguments)]
+pub fn denoise_topk_with_lora_timed(
+    gguf: &Gguf,
+    file: &[u8],
+    tokens: &[u32],
+    positions: &[usize],
+    block: (usize, usize),
+    top_k: usize,
+    lora: Option<&LoraModel>,
+) -> Result<(DenoiseTopKOutput, DenoiseTimings), ModelError> {
     if top_k == 0 {
         return Err(ModelError::Invalid("top_k must be at least 1"));
     }
+    let forward_started = Instant::now();
     let (config, hidden) = run_backbone(gguf, file, tokens, positions, block, lora)?;
-    // Keep all requested positions in one output projection. The output matrix
-    // is the largest tensor in a 4B model, so chunking by position would stream
-    // it p/chunk times; p is bounded by the caller's block size. If the peak
-    // logits buffer ever matters, chunk by vocabulary rows with a streaming
-    // logsumexp instead, which keeps the single weight stream.
-    let logits = projected_logits(gguf, file, &config, &hidden, positions)?;
+    let forward_ms = forward_started.elapsed().as_secs_f64() * 1000.0;
+    let (output, logits_ms, topk_ms) =
+        topk_from_hidden(gguf, file, &config, &hidden, positions, top_k)?;
+    Ok((
+        output,
+        DenoiseTimings {
+            forward_ms,
+            logits_ms,
+            topk_ms,
+        },
+    ))
+}
+
+/// Run one top-k step against a host-owned prefix cache. The cache is `None`
+/// on a fresh session and is filled after a successful step, so consecutive
+/// rounds on one canvas reuse the committed causal prefix.
+#[allow(clippy::too_many_arguments)]
+pub fn denoise_topk_with_session_cache_timed(
+    gguf: &Gguf,
+    file: &[u8],
+    tokens: &[u32],
+    positions: &[usize],
+    block: (usize, usize),
+    top_k: usize,
+    lora: Option<&LoraModel>,
+    cache: &mut Option<PrefixCache>,
+) -> Result<(DenoiseTopKOutput, DenoiseTimings), ModelError> {
+    if top_k == 0 {
+        return Err(ModelError::Invalid("top_k must be at least 1"));
+    }
+    let config = DllmConfig::from_gguf(gguf)?;
+    let owned = cache
+        .take()
+        .unwrap_or_else(|| PrefixCache::new(&config, lora_identity(lora)));
+    // The adapter is passed per step; a constructor-bound adapter would only
+    // duplicate that identity, so the session is created unbound.
+    let mut session = DllmSession::with_cache(gguf, file, owned, None)?;
+    let result = session.denoise_topk_with_lora_timed(tokens, positions, block, top_k, lora);
+    *cache = Some(session.into_cache());
+    result
+}
+
+/// Small `k` takes the streaming path; larger requests keep the original
+/// full-logits path so their arithmetic is untouched.
+const STREAM_TOPK_MAX_K: usize = 8;
+/// Vocabulary rows projected per streaming chunk. 512 rows × 32 positions is
+/// 64 KiB of logits, independent of a 150k-entry vocabulary.
+const STREAM_TOPK_CHUNK_ROWS: usize = 512;
+
+/// Shared entry point for the free and cached top-k paths.
+fn topk_from_hidden(
+    gguf: &Gguf,
+    file: &[u8],
+    config: &DllmConfig,
+    hidden: &[f32],
+    positions: &[usize],
+    top_k: usize,
+) -> Result<(DenoiseTopKOutput, f64, f64), ModelError> {
+    if top_k <= STREAM_TOPK_MAX_K {
+        projected_topk_streaming(gguf, file, config, hidden, positions, top_k)
+    } else {
+        let started = Instant::now();
+        let logits = projected_logits(gguf, file, config, hidden, positions)?;
+        let logits_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let started = Instant::now();
+        let output = topk_from_logits(config, positions, &logits, top_k);
+        let topk_ms = started.elapsed().as_secs_f64() * 1000.0;
+        Ok((output, logits_ms, topk_ms))
+    }
+}
+
+/// Top-k over a fully materialized logits buffer (the original behavior).
+fn topk_from_logits(
+    config: &DllmConfig,
+    positions: &[usize],
+    logits: &[f32],
+    top_k: usize,
+) -> DenoiseTopKOutput {
     let vocab_size = config.vocab_size;
     let k = top_k.min(vocab_size);
     let mut token_ids = Vec::with_capacity(positions.len() * k);
     let mut probabilities = Vec::with_capacity(positions.len() * k);
     let mut confidence = Vec::with_capacity(positions.len());
-
     for row in logits.chunks_exact(vocab_size) {
         let (max, sum) = softmax_stats(row);
         confidence.push(if sum > 0.0 { 1.0 / sum } else { 0.0 });
@@ -682,15 +812,165 @@ pub fn denoise_topk_with_lora(
             });
         }
     }
-
-    Ok(DenoiseTopKOutput {
+    DenoiseTopKOutput {
         positions: positions.to_vec(),
         token_ids,
         probabilities,
         confidence,
         vocab_size,
         top_k: k,
-    })
+    }
+}
+
+/// Streaming top-k: project vocabulary rows in chunks and fold each chunk
+/// directly into a bounded per-position heap and a running softmax denominator.
+/// Peak logits memory is `positions × STREAM_TOPK_CHUNK_ROWS`, not
+/// `positions × vocab_size`, and the large weight matrix is still streamed once.
+fn projected_topk_streaming(
+    gguf: &Gguf,
+    file: &[u8],
+    config: &DllmConfig,
+    hidden: &[f32],
+    positions: &[usize],
+    top_k: usize,
+) -> Result<(DenoiseTopKOutput, f64, f64), ModelError> {
+    let width = config.n_embd;
+    let output_norm = tensor(gguf, file, "output_norm.weight")?.vec()?;
+    if output_norm.len() != width {
+        return Err(ModelError::Shape("output_norm length".into()));
+    }
+    let mut selected = Vec::with_capacity(positions.len() * width);
+    for position in positions {
+        let start = position
+            .checked_mul(width)
+            .ok_or_else(|| ModelError::Shape("dllm hidden offset".into()))?;
+        let row = hidden
+            .get(start..start + width)
+            .ok_or_else(|| ModelError::Shape("dllm hidden length".into()))?;
+        selected.extend_from_slice(row);
+    }
+    let normed = rms_norm_batch(
+        &selected,
+        positions.len(),
+        width,
+        Some(&output_norm),
+        config.eps,
+    );
+    let output = output_tensor(gguf, file, config)?;
+    let vocab_size = config.vocab_size;
+    let k = top_k.min(vocab_size);
+    let mut stats: Vec<StreamStats> = (0..positions.len()).map(|_| StreamStats::new(k)).collect();
+    let mut logits_ms = 0.0;
+    let mut topk_ms = 0.0;
+
+    for start in (0..vocab_size).step_by(STREAM_TOPK_CHUNK_ROWS) {
+        let end = (start + STREAM_TOPK_CHUNK_ROWS).min(vocab_size);
+        let chunk_rows = end - start;
+        let started = Instant::now();
+        let chunk = output.matmul_range(&normed, positions.len(), start, end)?;
+        logits_ms += started.elapsed().as_secs_f64() * 1000.0;
+        let started = Instant::now();
+        for (row_index, row) in chunk.chunks_exact(chunk_rows).enumerate() {
+            let accumulator = &mut stats[row_index];
+            for (offset, value) in row.iter().copied().enumerate() {
+                accumulator.push(value, start + offset);
+            }
+        }
+        topk_ms += started.elapsed().as_secs_f64() * 1000.0;
+    }
+
+    let mut token_ids = Vec::with_capacity(positions.len() * k);
+    let mut probabilities = Vec::with_capacity(positions.len() * k);
+    let mut confidence = Vec::with_capacity(positions.len());
+    for accumulator in &stats {
+        let (max, sum) = (accumulator.max, accumulator.sum);
+        confidence.push(if sum > 0.0 { 1.0 / sum } else { 0.0 });
+        let mut entries: Vec<HeapEntry> = accumulator
+            .heap
+            .iter()
+            .map(|Reverse(entry)| *entry)
+            .collect();
+        entries.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| a.index.cmp(&b.index))
+        });
+        for entry in entries {
+            token_ids.push(entry.index as u32);
+            probabilities.push(if sum > 0.0 {
+                (entry.score - max).exp() / sum
+            } else {
+                0.0
+            });
+        }
+    }
+
+    Ok((
+        DenoiseTopKOutput {
+            positions: positions.to_vec(),
+            token_ids,
+            probabilities,
+            confidence,
+            vocab_size,
+            top_k: k,
+        },
+        logits_ms,
+        topk_ms,
+    ))
+}
+
+/// Bounded top-k plus a running logsumexp for one position. Non-finite logits
+/// are ignored, matching `softmax_stats`/`score` in the full-logits path.
+struct StreamStats {
+    k: usize,
+    heap: BinaryHeap<Reverse<HeapEntry>>,
+    max: f32,
+    sum: f32,
+}
+
+impl StreamStats {
+    fn new(k: usize) -> Self {
+        Self {
+            k,
+            heap: BinaryHeap::with_capacity(k),
+            max: f32::NEG_INFINITY,
+            sum: 0.0,
+        }
+    }
+
+    fn push(&mut self, value: f32, index: usize) {
+        let quality = score_from_value(value);
+        let entry = HeapEntry {
+            score: quality,
+            index,
+        };
+        if self.heap.len() < self.k {
+            self.heap.push(Reverse(entry));
+        } else if let Some(Reverse(worst)) = self.heap.peek() {
+            if entry > *worst {
+                self.heap.pop();
+                self.heap.push(Reverse(entry));
+            }
+        }
+        if value.is_finite() {
+            if value > self.max {
+                // Rescale the previous denominator before adopting the new max.
+                self.sum = self.sum * (self.max - value).exp() + 1.0;
+                self.max = value;
+            } else if self.max.is_finite() {
+                self.sum += (value - self.max).exp();
+            }
+        }
+    }
+}
+
+fn score_from_value(value: f32) -> f32 {
+    if value.is_finite() {
+        value
+    } else {
+        f32::NEG_INFINITY
+    }
 }
 
 fn projected_logits(
@@ -1239,12 +1519,7 @@ fn softmax_stats(row: &[f32]) -> (f32, f32) {
 
 /// A non-finite logit must never outrank or outweigh a real candidate.
 fn score(row: &[f32], index: usize) -> f32 {
-    let value = row[index];
-    if value.is_finite() {
-        value
-    } else {
-        f32::NEG_INFINITY
-    }
+    score_from_value(row[index])
 }
 
 /// Indices of the `k` largest values, descending. Ties break by index.
