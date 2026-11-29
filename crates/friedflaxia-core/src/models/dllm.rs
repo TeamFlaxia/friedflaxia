@@ -17,7 +17,7 @@
 use super::ModelError;
 use super::lora::{LoraModel, LoraModule};
 use crate::gguf::{Gguf, ModelConfig};
-use crate::ops::{rms_norm, rms_norm_batch, rope_neox_inplace, silu, softmax_in_place};
+use crate::ops::{rms_norm, rms_norm_batch, rope_neox_inplace, silu};
 use crate::tensor::{TensorView, tensor};
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashSet};
@@ -1233,6 +1233,54 @@ fn normalize_and_rope_qk(
     }
 }
 
+/// Range-reduced exponential with a short polynomial tail.
+///
+/// Attention evaluates millions of exponentials per denoise; on wasm the libm
+/// call dominates. Reducing to `|r| <= ln(2)/2` and using a degree-5 polynomial
+/// keeps the relative error around 1e-6, far below the model's tolerance, while
+/// avoiding a libm call per score.
+#[inline]
+fn fast_exp(value: f32) -> f32 {
+    let k = (value * core::f32::consts::LOG2_E).round();
+    let r = value - k * core::f32::consts::LN_2;
+    let poly = 1.0 + r * (1.0 + r * (0.5 + r * (1.0 / 6.0 + r * (1.0 / 24.0 + r / 120.0))));
+    let scale = f32::from_bits((((k as i32) + 127) as u32) << 23);
+    // Beyond f32's exponent range fall back to the exact libm path.
+    if k > 126.0 || k < -126.0 {
+        value.exp()
+    } else {
+        poly * scale
+    }
+}
+
+/// Attention softmax using [`fast_exp`].
+fn attention_softmax(values: &mut [f32]) {
+    if values.is_empty() {
+        return;
+    }
+    let mut max = f32::NEG_INFINITY;
+    for &value in values.iter() {
+        if value > max {
+            max = value;
+        }
+    }
+    let mut sum = 0.0f32;
+    for value in values.iter_mut() {
+        let exp = if max.is_finite() {
+            fast_exp(*value - max)
+        } else {
+            0.0
+        };
+        *value = exp;
+        sum += exp;
+    }
+    if sum > 0.0 {
+        for value in values.iter_mut() {
+            *value /= sum;
+        }
+    }
+}
+
 /// One key/value head slice for an absolute position, from either the cached
 /// prefix or the freshly projected rows.
 fn kv_row<'a>(
@@ -1321,7 +1369,7 @@ fn attention_round(
                 scores.push(crate::simd::dot(q_head, key) * scale);
                 other += 1;
             }
-            softmax_in_place(scores);
+            attention_softmax(scores);
             let out = &mut concat[local_query * q_dim + head * config.head_dim
                 ..local_query * q_dim + (head + 1) * config.head_dim];
             for (weight, other) in scores.iter().zip(0..key_end) {
