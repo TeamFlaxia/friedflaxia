@@ -1233,30 +1233,6 @@ fn normalize_and_rope_qk(
     }
 }
 
-/// One key/value head slice for an absolute position, from either the cached
-/// prefix or the freshly projected rows.
-fn kv_row<'a>(
-    position: usize,
-    fresh_start: usize,
-    prefix: &'a [f32],
-    fresh: &'a [f32],
-    kv_dim: usize,
-    kv_head: usize,
-    head_dim: usize,
-) -> &'a [f32] {
-    let start = if position < fresh_start {
-        position * kv_dim
-    } else {
-        (position - fresh_start) * kv_dim
-    };
-    let source = if position < fresh_start {
-        prefix
-    } else {
-        fresh
-    };
-    &source[start + kv_head * head_dim..start + (kv_head + 1) * head_dim]
-}
-
 /// The one attention routine. `fresh_start` is the absolute position of row 0
 /// in `q`/`k`/`v`; earlier keys/values come from the committed prefix cache.
 /// Uncached calls pass `fresh_start = 0` and empty prefix slices.
@@ -1288,39 +1264,17 @@ fn attention_round(
             let q_head = &q[local_query * q_dim + head * config.head_dim
                 ..local_query * q_dim + (head + 1) * config.head_dim];
             scores.clear();
-            scores.reserve(key_end);
-            let mut other = 0;
-            while other + 8 <= key_end {
-                let keys: [&[f32]; 8] = std::array::from_fn(|lane| {
-                    kv_row(
-                        other + lane,
-                        fresh_start,
-                        prefix_k,
-                        k,
-                        kv_dim,
-                        kv_head,
-                        config.head_dim,
-                    )
-                });
-                let dots = crate::simd::dot8(q_head, &keys);
-                for lane in 0..8 {
-                    scores.push(dots[lane] * scale);
-                }
-                other += 8;
-            }
-            while other < key_end {
-                let key = kv_row(
-                    other,
-                    fresh_start,
-                    prefix_k,
-                    k,
-                    kv_dim,
-                    kv_head,
-                    config.head_dim,
-                );
-                scores.push(crate::simd::dot(q_head, key) * scale);
-                other += 1;
-            }
+            scores.extend((0..key_end).map(|other| {
+                let key = if other < fresh_start {
+                    &prefix_k[other * kv_dim + kv_head * config.head_dim
+                        ..other * kv_dim + (kv_head + 1) * config.head_dim]
+                } else {
+                    let row = other - fresh_start;
+                    &k[row * kv_dim + kv_head * config.head_dim
+                        ..row * kv_dim + (kv_head + 1) * config.head_dim]
+                };
+                crate::simd::dot(q_head, key) * scale
+            }));
             softmax_in_place(scores);
             let out = &mut concat[local_query * q_dim + head * config.head_dim
                 ..local_query * q_dim + (head + 1) * config.head_dim];
