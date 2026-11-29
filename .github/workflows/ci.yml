@@ -9,7 +9,7 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -23,7 +23,7 @@ jobs:
   wasm:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
@@ -44,7 +44,7 @@ jobs:
       MODEL_SHA256: 6f1bd4ac6c5df7444f9cca7ca36cafe6cfa34cd6f49fefb1e0b4be8143aed8bc
       MODEL_PATH: ${{ github.workspace }}/.cache/embeddinggemma-2-Q8_0.gguf
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - name: Cache the pinned EmbeddingGemma GGUF
         uses: actions/cache@v4
@@ -73,7 +73,7 @@ jobs:
       MODEL_SHA256: cd94463f4cac9c700ec6750df8df005bb6846de410e159d1f5e985e1171693d3
       MODEL_PATH: ${{ github.workspace }}/.cache/d1-omni-600M-Q8_0.gguf
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - name: Cache the pinned d1-omni GGUF
         uses: actions/cache@v4
@@ -101,7 +101,7 @@ jobs:
       TEXT_SHA256: 6f1bd4ac6c5df7444f9cca7ca36cafe6cfa34cd6f49fefb1e0b4be8143aed8bc
       MMPROJ_SHA256: 0531309472a6bc6f4b146c3736eee7795ec9db1903c25490d3c937490cef6dd8
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - name: Cache EmbeddingGemma text and mmproj GGUFs
         uses: actions/cache@v4
@@ -138,7 +138,7 @@ jobs:
     env:
       MMPROJ_SHA256: df887978550cdbb45f0f57d7b436a0f844689f9f561395a144ced500606c3a89
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - name: Cache the d1 mmproj GGUF
         uses: actions/cache@v4
@@ -162,7 +162,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-python@v5
         with:
@@ -188,7 +188,7 @@ jobs:
       MODEL_SHA256: 0f13278bde4d700118c8cf13d293af897a8974e74293de887aa383c567352a8e
       MODEL_PATH: ${{ github.workspace }}/.cache/qwen3-bd3lm-q4_0.gguf
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - name: Cache the pinned dLLM GGUF
         uses: actions/cache@v4
@@ -216,7 +216,7 @@ jobs:
       MODEL_SHA256: 33deed2822f799de4d15bb03bea1ac40efa7d663d9239ee54cc7f65f5ab92917
       MODEL_PATH: ${{ github.workspace }}/.cache/plamo-3-translate-0.8b-Q4_0.gguf
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - name: Cache the pinned PLaMO GGUF
         uses: actions/cache@v4
