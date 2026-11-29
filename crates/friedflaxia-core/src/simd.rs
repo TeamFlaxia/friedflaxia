@@ -63,6 +63,79 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     }
 }
 
+/// Four dot products sharing one weight vector.
+///
+/// Quantized batched matmuls dequantize each weight block once and then need
+/// its dot against several input rows. Computing four at once keeps the weight
+/// vector in registers and amortizes the horizontal reduction fourfold.
+pub fn dot4(a: &[f32], b0: &[f32], b1: &[f32], b2: &[f32], b3: &[f32]) -> [f32; 4] {
+    assert_eq!(a.len(), b0.len());
+    assert_eq!(a.len(), b1.len());
+    assert_eq!(a.len(), b2.len());
+    assert_eq!(a.len(), b3.len());
+    if !is_enabled() || a.len() < 8 {
+        return [
+            dot_scalar(a, b0),
+            dot_scalar(a, b1),
+            dot_scalar(a, b2),
+            dot_scalar(a, b3),
+        ];
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        unsafe {
+            dot4_wasm(
+                a.as_ptr(),
+                b0.as_ptr(),
+                b1.as_ptr(),
+                b2.as_ptr(),
+                b3.as_ptr(),
+                a.len(),
+            )
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "simd128")))]
+    {
+        [
+            dot_scalar(a, b0),
+            dot_scalar(a, b1),
+            dot_scalar(a, b2),
+            dot_scalar(a, b3),
+        ]
+    }
+    #[cfg(all(target_arch = "x86_64", not(target_arch = "wasm32")))]
+    {
+        if std::is_x86_feature_detected!("avx2") {
+            unsafe {
+                dot4_avx2(
+                    a.as_ptr(),
+                    b0.as_ptr(),
+                    b1.as_ptr(),
+                    b2.as_ptr(),
+                    b3.as_ptr(),
+                    a.len(),
+                )
+            }
+        } else {
+            [
+                dot_scalar(a, b0),
+                dot_scalar(a, b1),
+                dot_scalar(a, b2),
+                dot_scalar(a, b3),
+            ]
+        }
+    }
+    #[cfg(not(any(target_arch = "wasm32", target_arch = "x86_64")))]
+    {
+        [
+            dot_scalar(a, b0),
+            dot_scalar(a, b1),
+            dot_scalar(a, b2),
+            dot_scalar(a, b3),
+        ]
+    }
+}
+
 /// Dot product of little-endian `f32` bytes with an `f32` slice.
 ///
 /// GGUF stores tensors as bytes, so loading directly from the unaligned weight
@@ -157,6 +230,58 @@ fn dot_scalar_bytes(bytes: &[u8], b: &[f32]) -> f32 {
         .sum()
 }
 
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[target_feature(enable = "simd128")]
+unsafe fn dot4_wasm(
+    a: *const f32,
+    b0: *const f32,
+    b1: *const f32,
+    b2: *const f32,
+    b3: *const f32,
+    len: usize,
+) -> [f32; 4] {
+    use core::arch::wasm32::{f32x4, f32x4_add, f32x4_extract_lane, f32x4_mul, v128_load};
+    unsafe {
+        let zero = f32x4(0.0, 0.0, 0.0, 0.0);
+        let (mut acc0, mut acc1, mut acc2, mut acc3) = (zero, zero, zero, zero);
+        let mut index = 0;
+        while index + 4 <= len {
+            let weight = v128_load(a.add(index).cast());
+            acc0 = f32x4_add(acc0, f32x4_mul(weight, v128_load(b0.add(index).cast())));
+            acc1 = f32x4_add(acc1, f32x4_mul(weight, v128_load(b1.add(index).cast())));
+            acc2 = f32x4_add(acc2, f32x4_mul(weight, v128_load(b2.add(index).cast())));
+            acc3 = f32x4_add(acc3, f32x4_mul(weight, v128_load(b3.add(index).cast())));
+            index += 4;
+        }
+        let mut out = [0.0f32; 4];
+        out[0] = f32x4_extract_lane::<0>(acc0)
+            + f32x4_extract_lane::<1>(acc0)
+            + f32x4_extract_lane::<2>(acc0)
+            + f32x4_extract_lane::<3>(acc0);
+        out[1] = f32x4_extract_lane::<0>(acc1)
+            + f32x4_extract_lane::<1>(acc1)
+            + f32x4_extract_lane::<2>(acc1)
+            + f32x4_extract_lane::<3>(acc1);
+        out[2] = f32x4_extract_lane::<0>(acc2)
+            + f32x4_extract_lane::<1>(acc2)
+            + f32x4_extract_lane::<2>(acc2)
+            + f32x4_extract_lane::<3>(acc2);
+        out[3] = f32x4_extract_lane::<0>(acc3)
+            + f32x4_extract_lane::<1>(acc3)
+            + f32x4_extract_lane::<2>(acc3)
+            + f32x4_extract_lane::<3>(acc3);
+        while index < len {
+            let weight = *a.add(index);
+            out[0] += weight * *b0.add(index);
+            out[1] += weight * *b1.add(index);
+            out[2] += weight * *b2.add(index);
+            out[3] += weight * *b3.add(index);
+            index += 1;
+        }
+        out
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 #[target_feature(enable = "simd128")]
 unsafe fn dot_wasm(a: *const f32, b: &[f32], len: usize) -> f32 {
@@ -224,6 +349,71 @@ unsafe fn sum_wasm(a: &[f32]) -> f32 {
             index += 1;
         }
         total
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_arch = "wasm32")))]
+#[target_feature(enable = "avx2")]
+unsafe fn dot4_avx2(
+    a: *const f32,
+    b0: *const f32,
+    b1: *const f32,
+    b2: *const f32,
+    b3: *const f32,
+    len: usize,
+) -> [f32; 4] {
+    use std::arch::x86_64::{
+        __m256, _mm256_add_ps, _mm256_loadu_ps, _mm256_mul_ps, _mm256_setzero_ps, _mm256_storeu_ps,
+    };
+    unsafe {
+        let chunks = len / 8;
+        let (mut acc0, mut acc1, mut acc2, mut acc3) = (
+            _mm256_setzero_ps(),
+            _mm256_setzero_ps(),
+            _mm256_setzero_ps(),
+            _mm256_setzero_ps(),
+        );
+        for index in 0..chunks {
+            let weight = _mm256_loadu_ps(a.add(index * 8));
+            acc0 = _mm256_add_ps(
+                acc0,
+                _mm256_mul_ps(weight, _mm256_loadu_ps(b0.add(index * 8))),
+            );
+            acc1 = _mm256_add_ps(
+                acc1,
+                _mm256_mul_ps(weight, _mm256_loadu_ps(b1.add(index * 8))),
+            );
+            acc2 = _mm256_add_ps(
+                acc2,
+                _mm256_mul_ps(weight, _mm256_loadu_ps(b2.add(index * 8))),
+            );
+            acc3 = _mm256_add_ps(
+                acc3,
+                _mm256_mul_ps(weight, _mm256_loadu_ps(b3.add(index * 8))),
+            );
+        }
+        fn horizontal(acc: __m256) -> f32 {
+            let mut lanes = [0.0f32; 8];
+            unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), acc) };
+            ((lanes[0] + lanes[1]) + (lanes[2] + lanes[3]))
+                + ((lanes[4] + lanes[5]) + (lanes[6] + lanes[7]))
+        }
+        let mut out = [
+            horizontal(acc0),
+            horizontal(acc1),
+            horizontal(acc2),
+            horizontal(acc3),
+        ];
+        let mut index = chunks * 8;
+        while index < len {
+            let weight = *a.add(index);
+            out[0] += weight * *b0.add(index);
+            out[1] += weight * *b1.add(index);
+            out[2] += weight * *b2.add(index);
+            out[3] += weight * *b3.add(index);
+            index += 1;
+        }
+        out
     }
 }
 

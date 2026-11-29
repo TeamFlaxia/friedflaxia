@@ -39,7 +39,7 @@ impl std::error::Error for MatvecError {}
 ///
 /// The block is dequantized once and reused for this many input vectors, which
 /// is what turns the per-token memory traffic into a single streaming pass.
-pub const MATMUL_TILE_TOKENS: usize = 16;
+pub const MATMUL_TILE_TOKENS: usize = 32;
 
 fn validate_shape(
     weights: &[u8],
@@ -172,18 +172,30 @@ pub fn matmul_q8_0(
                 for (index, value) in dequantized.iter_mut().enumerate() {
                     *value = (bytes[2 + index] as i8) as f32;
                 }
-                for index in 0..tile {
+                // Four tokens share one dequantized weight block and one SIMD
+                // reduction pass; the tail keeps the ordinary dot kernel.
+                let mut index = 0;
+                while index + 4 <= tile {
+                    let i0 = (start_token + index) * cols + offset;
+                    let i1 = i0 + cols;
+                    let i2 = i1 + cols;
+                    let i3 = i2 + cols;
+                    let dots = simd::dot4(
+                        &dequantized,
+                        &inputs[i0..i0 + QK],
+                        &inputs[i1..i1 + QK],
+                        &inputs[i2..i2 + QK],
+                        &inputs[i3..i3 + QK],
+                    );
+                    for lane in 0..4 {
+                        acc[index + lane] += scale * dots[lane];
+                    }
+                    index += 4;
+                }
+                while index < tile {
                     let input_block = &inputs[(start_token + index) * cols + offset..][..QK];
-                    let dot = if simd::is_enabled() {
-                        simd::dot(&dequantized, input_block)
-                    } else {
-                        let mut dot = 0.0f32;
-                        for lane in 0..QK {
-                            dot += dequantized[lane] * input_block[lane];
-                        }
-                        dot
-                    };
-                    acc[index] += scale * dot;
+                    acc[index] += scale * simd::dot(&dequantized, input_block);
+                    index += 1;
                 }
             }
             for index in 0..tile {
@@ -235,18 +247,30 @@ pub fn matmul_q4_0(
                     dequantized[lane] = ((packed & 0x0f) as i8 - 8) as f32;
                     dequantized[QK / 2 + lane] = ((packed >> 4) as i8 - 8) as f32;
                 }
-                for index in 0..tile {
+                // Four tokens share one dequantized weight block and one SIMD
+                // reduction pass; the tail keeps the ordinary dot kernel.
+                let mut index = 0;
+                while index + 4 <= tile {
+                    let i0 = (start_token + index) * cols + offset;
+                    let i1 = i0 + cols;
+                    let i2 = i1 + cols;
+                    let i3 = i2 + cols;
+                    let dots = simd::dot4(
+                        &dequantized,
+                        &inputs[i0..i0 + QK],
+                        &inputs[i1..i1 + QK],
+                        &inputs[i2..i2 + QK],
+                        &inputs[i3..i3 + QK],
+                    );
+                    for lane in 0..4 {
+                        acc[index + lane] += scale * dots[lane];
+                    }
+                    index += 4;
+                }
+                while index < tile {
                     let input_block = &inputs[(start_token + index) * cols + offset..][..QK];
-                    let dot = if simd::is_enabled() {
-                        simd::dot(&dequantized, input_block)
-                    } else {
-                        let mut dot = 0.0f32;
-                        for lane in 0..QK {
-                            dot += dequantized[lane] * input_block[lane];
-                        }
-                        dot
-                    };
-                    acc[index] += scale * dot;
+                    acc[index] += scale * simd::dot(&dequantized, input_block);
+                    index += 1;
                 }
             }
             for index in 0..tile {
