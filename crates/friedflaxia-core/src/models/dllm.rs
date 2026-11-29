@@ -21,7 +21,26 @@ use crate::ops::{rms_norm, rms_norm_batch, rope_neox_inplace, silu, softmax_in_p
 use crate::tensor::{TensorView, tensor};
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashSet};
-use std::time::Instant;
+
+/// Millisecond clock used by the denoise timing diagnostics.
+///
+/// `std::time::now_ms()` panics on `wasm32-unknown-unknown`, so the wasm
+/// build reads the JS clock instead. Native builds keep `Instant`.
+#[cfg(target_arch = "wasm32")]
+fn now_ms() -> f64 {
+    js_sys::Date::now()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn now_ms() -> f64 {
+    use std::sync::OnceLock;
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs_f64()
+        * 1000.0
+}
 
 /// Architecture string used by Theia's pinned dLLM GGUFs.
 pub const DLLM_ARCHITECTURE: &str = "qwen3-dllm";
@@ -512,7 +531,7 @@ impl<'a> DllmSession<'a> {
             return Err(ModelError::Invalid("top_k must be at least 1"));
         }
         validate_input(&self.config, tokens, positions, block)?;
-        let forward_started = Instant::now();
+        let forward_started = now_ms();
         let prefix = self.effective_prefix_len(tokens, block, lora);
         let rows = forward_hidden_cached(
             self.gguf,
@@ -524,7 +543,7 @@ impl<'a> DllmSession<'a> {
             &self.cache,
             prefix,
         )?;
-        let forward_ms = forward_started.elapsed().as_secs_f64() * 1000.0;
+        let forward_ms = now_ms() - forward_started;
         let (output, logits_ms, topk_ms) = topk_from_hidden(
             self.gguf,
             self.file,
@@ -715,9 +734,9 @@ pub fn denoise_topk_with_lora_timed(
     if top_k == 0 {
         return Err(ModelError::Invalid("top_k must be at least 1"));
     }
-    let forward_started = Instant::now();
+    let forward_started = now_ms();
     let (config, hidden) = run_backbone(gguf, file, tokens, positions, block, lora)?;
-    let forward_ms = forward_started.elapsed().as_secs_f64() * 1000.0;
+    let forward_ms = now_ms() - forward_started;
     let (output, logits_ms, topk_ms) =
         topk_from_hidden(gguf, file, &config, &hidden, positions, top_k)?;
     Ok((
@@ -778,12 +797,12 @@ fn topk_from_hidden(
     if top_k <= STREAM_TOPK_MAX_K {
         projected_topk_streaming(gguf, file, config, hidden, positions, top_k)
     } else {
-        let started = Instant::now();
+        let started = now_ms();
         let logits = projected_logits(gguf, file, config, hidden, positions)?;
-        let logits_ms = started.elapsed().as_secs_f64() * 1000.0;
-        let started = Instant::now();
+        let logits_ms = now_ms() - started;
+        let started = now_ms();
         let output = topk_from_logits(config, positions, &logits, top_k);
-        let topk_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let topk_ms = now_ms() - started;
         Ok((output, logits_ms, topk_ms))
     }
 }
@@ -866,17 +885,17 @@ fn projected_topk_streaming(
     for start in (0..vocab_size).step_by(STREAM_TOPK_CHUNK_ROWS) {
         let end = (start + STREAM_TOPK_CHUNK_ROWS).min(vocab_size);
         let chunk_rows = end - start;
-        let started = Instant::now();
+        let started = now_ms();
         let chunk = output.matmul_range(&normed, positions.len(), start, end)?;
-        logits_ms += started.elapsed().as_secs_f64() * 1000.0;
-        let started = Instant::now();
+        logits_ms += now_ms() - started;
+        let started = now_ms();
         for (row_index, row) in chunk.chunks_exact(chunk_rows).enumerate() {
             let accumulator = &mut stats[row_index];
             for (offset, value) in row.iter().copied().enumerate() {
                 accumulator.push(value, start + offset);
             }
         }
-        topk_ms += started.elapsed().as_secs_f64() * 1000.0;
+        topk_ms += now_ms() - started;
     }
 
     let mut token_ids = Vec::with_capacity(positions.len() * k);
