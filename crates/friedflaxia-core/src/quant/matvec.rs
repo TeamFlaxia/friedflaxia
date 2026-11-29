@@ -172,9 +172,21 @@ pub fn matmul_q8_0(
                 for (index, value) in dequantized.iter_mut().enumerate() {
                     *value = (bytes[2 + index] as i8) as f32;
                 }
-                // Four tokens share one dequantized weight block and one SIMD
-                // reduction pass; the tail keeps the ordinary dot kernel.
+                // Eight tokens share one dequantized block and one SIMD
+                // reduction pass; the tail keeps the smaller dot kernels.
                 let mut index = 0;
+                while index + 8 <= tile {
+                    let base = (start_token + index) * cols + offset;
+                    let rows: [&[f32]; 8] = std::array::from_fn(|lane| {
+                        let start = base + lane * cols;
+                        &inputs[start..start + QK]
+                    });
+                    let dots = simd::dot8(&dequantized, &rows);
+                    for lane in 0..8 {
+                        acc[index + lane] += scale * dots[lane];
+                    }
+                    index += 8;
+                }
                 while index + 4 <= tile {
                     let i0 = (start_token + index) * cols + offset;
                     let i1 = i0 + cols;
@@ -247,9 +259,21 @@ pub fn matmul_q4_0(
                     dequantized[lane] = ((packed & 0x0f) as i8 - 8) as f32;
                     dequantized[QK / 2 + lane] = ((packed >> 4) as i8 - 8) as f32;
                 }
-                // Four tokens share one dequantized weight block and one SIMD
-                // reduction pass; the tail keeps the ordinary dot kernel.
+                // Eight tokens share one dequantized block and one SIMD
+                // reduction pass; the tail keeps the smaller dot kernels.
                 let mut index = 0;
+                while index + 8 <= tile {
+                    let base = (start_token + index) * cols + offset;
+                    let rows: [&[f32]; 8] = std::array::from_fn(|lane| {
+                        let start = base + lane * cols;
+                        &inputs[start..start + QK]
+                    });
+                    let dots = simd::dot8(&dequantized, &rows);
+                    for lane in 0..8 {
+                        acc[index + lane] += scale * dots[lane];
+                    }
+                    index += 8;
+                }
                 while index + 4 <= tile {
                     let i0 = (start_token + index) * cols + offset;
                     let i1 = i0 + cols;

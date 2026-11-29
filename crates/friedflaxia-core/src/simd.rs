@@ -136,6 +136,85 @@ pub fn dot4(a: &[f32], b0: &[f32], b1: &[f32], b2: &[f32], b3: &[f32]) -> [f32; 
     }
 }
 
+/// Eight dot products sharing one weight vector. See [`dot4`] for the motive;
+/// eight accumulators halve the number of horizontal reductions again.
+pub fn dot8(a: &[f32], rows: &[&[f32]; 8]) -> [f32; 8] {
+    assert!(rows.iter().all(|row| row.len() == a.len()));
+    if !is_enabled() || a.len() < 8 {
+        let mut out = [0.0f32; 8];
+        for (index, row) in rows.iter().enumerate() {
+            out[index] = dot_scalar(a, row);
+        }
+        return out;
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        let mut pointers = [a.as_ptr(); 9];
+        for (index, row) in rows.iter().enumerate() {
+            pointers[index + 1] = row.as_ptr();
+        }
+        unsafe {
+            dot8_wasm(
+                pointers[0],
+                pointers[1],
+                pointers[2],
+                pointers[3],
+                pointers[4],
+                pointers[5],
+                pointers[6],
+                pointers[7],
+                pointers[8],
+                a.len(),
+            )
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "simd128")))]
+    {
+        let mut out = [0.0f32; 8];
+        for (index, row) in rows.iter().enumerate() {
+            out[index] = dot_scalar(a, row);
+        }
+        out
+    }
+    #[cfg(all(target_arch = "x86_64", not(target_arch = "wasm32")))]
+    {
+        if std::is_x86_feature_detected!("avx2") {
+            let mut pointers = [a.as_ptr(); 9];
+            for (index, row) in rows.iter().enumerate() {
+                pointers[index + 1] = row.as_ptr();
+            }
+            unsafe {
+                dot8_avx2(
+                    pointers[0],
+                    pointers[1],
+                    pointers[2],
+                    pointers[3],
+                    pointers[4],
+                    pointers[5],
+                    pointers[6],
+                    pointers[7],
+                    pointers[8],
+                    a.len(),
+                )
+            }
+        } else {
+            let mut out = [0.0f32; 8];
+            for (index, row) in rows.iter().enumerate() {
+                out[index] = dot_scalar(a, row);
+            }
+            out
+        }
+    }
+    #[cfg(not(any(target_arch = "wasm32", target_arch = "x86_64")))]
+    {
+        let mut out = [0.0f32; 8];
+        for (index, row) in rows.iter().enumerate() {
+            out[index] = dot_scalar(a, row);
+        }
+        out
+    }
+}
+
 /// Dot product of little-endian `f32` bytes with an `f32` slice.
 ///
 /// GGUF stores tensors as bytes, so loading directly from the unaligned weight
@@ -228,6 +307,55 @@ fn dot_scalar_bytes(bytes: &[u8], b: &[f32]) -> f32 {
         .zip(b)
         .map(|(chunk, value)| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) * value)
         .sum()
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[target_feature(enable = "simd128")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn dot8_wasm(
+    a: *const f32,
+    b0: *const f32,
+    b1: *const f32,
+    b2: *const f32,
+    b3: *const f32,
+    b4: *const f32,
+    b5: *const f32,
+    b6: *const f32,
+    b7: *const f32,
+    len: usize,
+) -> [f32; 8] {
+    use core::arch::wasm32::{f32x4, f32x4_add, f32x4_extract_lane, f32x4_mul, v128_load};
+    unsafe {
+        let zero = f32x4(0.0, 0.0, 0.0, 0.0);
+        let mut acc = [zero; 8];
+        let rows = [b0, b1, b2, b3, b4, b5, b6, b7];
+        let mut index = 0;
+        while index + 4 <= len {
+            let weight = v128_load(a.add(index).cast());
+            for lane in 0..8 {
+                acc[lane] = f32x4_add(
+                    acc[lane],
+                    f32x4_mul(weight, v128_load(rows[lane].add(index).cast())),
+                );
+            }
+            index += 4;
+        }
+        let mut out = [0.0f32; 8];
+        for lane in 0..8 {
+            out[lane] = f32x4_extract_lane::<0>(acc[lane])
+                + f32x4_extract_lane::<1>(acc[lane])
+                + f32x4_extract_lane::<2>(acc[lane])
+                + f32x4_extract_lane::<3>(acc[lane]);
+        }
+        while index < len {
+            let weight = *a.add(index);
+            for lane in 0..8 {
+                out[lane] += weight * *rows[lane].add(index);
+            }
+            index += 1;
+        }
+        out
+    }
 }
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -349,6 +477,56 @@ unsafe fn sum_wasm(a: &[f32]) -> f32 {
             index += 1;
         }
         total
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_arch = "wasm32")))]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn dot8_avx2(
+    a: *const f32,
+    b0: *const f32,
+    b1: *const f32,
+    b2: *const f32,
+    b3: *const f32,
+    b4: *const f32,
+    b5: *const f32,
+    b6: *const f32,
+    b7: *const f32,
+    len: usize,
+) -> [f32; 8] {
+    use std::arch::x86_64::{
+        __m256, _mm256_add_ps, _mm256_loadu_ps, _mm256_mul_ps, _mm256_setzero_ps, _mm256_storeu_ps,
+    };
+    unsafe {
+        let rows = [b0, b1, b2, b3, b4, b5, b6, b7];
+        let chunks = len / 8;
+        let mut acc = [_mm256_setzero_ps(); 8];
+        for index in 0..chunks {
+            let weight = _mm256_loadu_ps(a.add(index * 8));
+            for lane in 0..8 {
+                acc[lane] = _mm256_add_ps(
+                    acc[lane],
+                    _mm256_mul_ps(weight, _mm256_loadu_ps(rows[lane].add(index * 8))),
+                );
+            }
+        }
+        let mut out = [0.0f32; 8];
+        for lane in 0..8 {
+            let mut values = [0.0f32; 8];
+            _mm256_storeu_ps(values.as_mut_ptr(), acc[lane]);
+            out[lane] = ((values[0] + values[1]) + (values[2] + values[3]))
+                + ((values[4] + values[5]) + (values[6] + values[7]));
+        }
+        let mut index = chunks * 8;
+        while index < len {
+            let weight = *a.add(index);
+            for lane in 0..8 {
+                out[lane] += weight * *rows[lane].add(index);
+            }
+            index += 1;
+        }
+        out
     }
 }
 
