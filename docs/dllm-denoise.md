@@ -125,6 +125,13 @@ identity and the offline update path; they carry no quality claim. A real
 trained adapter must replace them before any evaluation or release. Filenames
 say `f32` because the adapter tensors are F32 (the *base* is Q4_0).
 
+`make_lora --zero` emits the same rank=32 / alpha=64, 28-layer × 7-module GGUF
+contract (F32 tensors, canonical names and shapes, expert metadata) with every
+`lora_a` / `lora_b` value set to zero. Since the LoRA delta is
+`(alpha/rank) · B(Ax)`, these are true no-op adapters: loading one leaves the
+base model output unchanged. They are neutral format/load-path baselines, not
+trained experts.
+
 `--round-out` writes a deterministic SFT round for `blk.0.attn_q`: `x` is a
 seeded normal vector, `logits` are the generated adapter's own LoRA delta
 (`alpha/rank · B(Ax)`), and `target` is the argmax of those synthetic logits.

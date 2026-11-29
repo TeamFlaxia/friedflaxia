@@ -5,7 +5,7 @@
 use friedflaxia_core::gguf::{Gguf, ParseOptions, Value};
 use friedflaxia_core::models::dllm::{DllmConfig, denoise_step, denoise_step_with_lora};
 use friedflaxia_core::models::lora::{LoraModel, LoraModule};
-use friedflaxia_core::train::lora_factory::{build_seed_adapter, expert_seed};
+use friedflaxia_core::train::lora_factory::{build_seed_adapter, build_zero_adapter, expert_seed};
 use friedflaxia_core::train::lora_weights::LoraWeights;
 use friedflaxia_core::train::rng::SplitMix64;
 
@@ -24,6 +24,21 @@ fn config() -> DllmConfig {
         eps: 1e-6,
         rope_freq_base: 10_000.0,
         vocab_size: 5,
+    }
+}
+
+/// Verified pinned base config (the one `--pinned-config` uses in make_lora).
+fn pinned_config() -> DllmConfig {
+    DllmConfig {
+        n_layer: 28,
+        n_embd: 1024,
+        n_ff: 3072,
+        n_head: 16,
+        n_head_kv: 8,
+        head_dim: 128,
+        eps: 1e-6,
+        rope_freq_base: 1_000_000.0,
+        vocab_size: 151_936,
     }
 }
 
@@ -377,5 +392,114 @@ fn pinned_base_shapes_match_the_generator_config() {
                 f32_data(&updated, &Gguf::parse(&updated).unwrap(), name),
             );
         }
+    }
+}
+
+#[test]
+fn zero_adapter_is_a_no_op_through_the_production_path() {
+    let c = config();
+    let bytes = build_zero_adapter(&c, RANK, ALPHA, "code").expect("zero adapter bytes");
+    let gguf = Gguf::parse(&bytes).expect("zero adapter parses");
+    assert_eq!(
+        gguf.metadata("general.architecture"),
+        Some(&Value::String("qwen3-dllm-lora".into()))
+    );
+    assert_eq!(
+        gguf.metadata("qwen3-dllm-lora.rank"),
+        Some(&Value::U32(RANK))
+    );
+    assert_eq!(
+        gguf.metadata("qwen3-dllm-lora.alpha"),
+        Some(&Value::F32(ALPHA))
+    );
+    assert_eq!(
+        gguf.metadata("qwen3-dllm-lora.expert"),
+        Some(&Value::String("code".into()))
+    );
+    assert_eq!(gguf.tensor_count(), c.n_layer * 7 * 2);
+    for info in gguf.tensors() {
+        assert!(
+            f32_data(&bytes, &gguf, &info.name)
+                .iter()
+                .all(|value| *value == 0.0)
+        );
+    }
+    let lora = LoraModel::from_gguf(gguf, bytes, &c).expect("LoraModel::from_gguf");
+    assert_eq!(lora.rank(), RANK as usize);
+    assert!((lora.scale() - ALPHA / RANK as f32).abs() < 1e-6);
+    assert_eq!(lora.expert(), Some("code"));
+    assert_eq!(lora.pair_count(), c.n_layer * 7);
+
+    let base = base_bytes();
+    let base_gguf = Gguf::parse(&base).expect("tiny base parses");
+    let adapter = build_zero_adapter(&c, RANK, ALPHA, "code").expect("zero adapter bytes");
+    let adapter_gguf = Gguf::parse(&adapter).expect("adapter parses");
+    let lora = LoraModel::from_gguf(adapter_gguf, adapter, &c).expect("adapter loads");
+    let tokens = [1, 2, 3, 4];
+    let positions = [2, 3];
+    let block = (2, 4);
+    let plain = denoise_step(&base_gguf, &base, &tokens, &positions, block).expect("base step");
+    let adapted =
+        denoise_step_with_lora(&base_gguf, &base, &tokens, &positions, block, Some(&lora))
+            .expect("zero-adapter step");
+    assert_eq!(
+        plain.logits, adapted.logits,
+        "zero LoRA must not change logits"
+    );
+}
+
+#[test]
+fn zero_adapter_artifacts_load_with_pinned_config_and_are_all_zero() {
+    let c = pinned_config();
+    for (expert, file) in [
+        ("code", "theia-code-zero-f32.gguf"),
+        ("math", "theia-math-zero-f32.gguf"),
+        ("chat", "theia-chat-zero-f32.gguf"),
+    ] {
+        let path = format!("{}/../../artifacts/{file}", env!("CARGO_MANIFEST_DIR"));
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue; // artifacts are gitignored; skip when not generated locally
+        };
+        let gguf = Gguf::parse(&bytes).expect("zero artifact parses");
+        assert_eq!(
+            gguf.metadata("general.architecture"),
+            Some(&Value::String("qwen3-dllm-lora".into()))
+        );
+        assert_eq!(gguf.metadata("qwen3-dllm-lora.rank"), Some(&Value::U32(32)));
+        assert_eq!(
+            gguf.metadata("qwen3-dllm-lora.alpha"),
+            Some(&Value::F32(64.0))
+        );
+        assert_eq!(
+            gguf.metadata("qwen3-dllm-lora.expert"),
+            Some(&Value::String(expert.into()))
+        );
+        assert_eq!(gguf.tensor_count(), c.n_layer * 7 * 2);
+        let mut checked = 0;
+        for info in gguf.tensors() {
+            let values = f32_data(&bytes, &gguf, &info.name);
+            assert!(
+                values.iter().all(|value| *value == 0.0),
+                "{} has a non-zero value",
+                info.name
+            );
+            let expected: usize = info.dims.iter().product::<u64>().try_into().unwrap();
+            assert_eq!(values.len(), expected, "{} shape", info.name);
+            checked += 1;
+        }
+        assert_eq!(checked, gguf.tensor_count());
+
+        let lora = LoraModel::from_gguf(gguf, bytes, &c).expect("LoraModel::from_gguf");
+        assert_eq!(lora.rank(), 32);
+        assert!((lora.scale() - 2.0).abs() < 1e-6);
+        assert_eq!(lora.expert(), Some(expert));
+        assert_eq!(lora.pair_count(), c.n_layer * 7);
+
+        // The applied delta is exactly zero on real shapes too.
+        let mut out = vec![1.5f32; c.q_dim()];
+        let input = vec![1.0f32; c.n_embd];
+        lora.apply(0, LoraModule::AttnQ, &input, 1, &mut out)
+            .expect("lora apply");
+        assert!(out.iter().all(|value| *value == 1.5));
     }
 }

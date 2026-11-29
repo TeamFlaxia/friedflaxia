@@ -86,6 +86,12 @@ trained experts.** They only prove loadability and expert identity; a real
 trained adapter must replace them before any quality claim. Filenames say
 `f32` because the adapter tensors are F32, not the Q4_0 base.
 
+`make_lora --zero` emits the same adapter contract (rank 32, alpha 64, all 7
+modules × 28 layers, F32 tensors, canonical names, expert id) with every A/B
+tensor zero. Because the delta is `(alpha/rank) · B(Ax)`, these adapters are
+true no-ops that preserve the base model output; they are neutral baselines for
+load-path checks, not trained experts.
+
 `--round-out` produces a deterministic SFT round derived from the adapter
 itself: `x` is seeded, `logits` are the LoRA delta `B(Ax) · alpha/rank`, and
 `target` is their argmax. This is a mechanical training-input example, not an

@@ -1,8 +1,9 @@
 //! Produce deterministic `qwen3-dllm-lora` GGUF adapters for Theia's internal test.
 //!
-//! WARNING: the weights are deterministic SplitMix64 seeds, NOT trained
-//! experts. They exist to prove the artifact format and the load path. Replace
-//! them with a trained adapter before making any quality claim.
+//! WARNING: by default the weights are deterministic SplitMix64 seeds, NOT
+//! trained experts. They exist to prove the artifact format and the load path.
+//! Replace them with a trained adapter before making any quality claim.
+//! `--zero` instead emits an all-zero, true no-op adapter.
 //!
 //! ```sh
 //! # Preferred: derive all shapes from the pinned base GGUF.
@@ -13,6 +14,10 @@
 //! # Fallback: verified pinned-base config (no base GGUF required).
 //! cargo run -p friedflaxia-core --example make_lora -- \
 //!   --pinned-config --expert math --out artifacts/theia-math-f32.gguf
+//!
+//! # True no-op adapter: all A/B tensors zero, metadata/contract unchanged.
+//! cargo run -p friedflaxia-core --example make_lora -- \
+//!   --pinned-config --zero --expert code --out artifacts/theia-code-zero-f32.gguf
 //! ```
 //!
 //! `--round-out` additionally writes a deterministic SFT round JSON for
@@ -24,7 +29,7 @@ use friedflaxia_core::gguf::{Gguf, ParseOptions};
 use friedflaxia_core::models::dllm::DllmConfig;
 use friedflaxia_core::tensor::tensor;
 use friedflaxia_core::train::lora_factory::{
-    DEFAULT_ALPHA, DEFAULT_RANK, DEFAULT_SEED, build_seed_adapter, expert_seed,
+    DEFAULT_ALPHA, DEFAULT_RANK, DEFAULT_SEED, build_seed_adapter, build_zero_adapter, expert_seed,
 };
 use friedflaxia_core::train::rng::SplitMix64;
 use std::env;
@@ -50,6 +55,7 @@ fn pinned_config() -> DllmConfig {
 struct Args {
     base: Option<String>,
     pinned_config: bool,
+    zero: bool,
     expert: String,
     out: String,
     rank: u32,
@@ -61,6 +67,7 @@ struct Args {
 fn parse_args() -> Result<Args, String> {
     let mut base = None;
     let mut pinned_config = false;
+    let mut zero = false;
     let mut expert = None;
     let mut out = None;
     let mut rank = DEFAULT_RANK;
@@ -72,6 +79,7 @@ fn parse_args() -> Result<Args, String> {
         match flag.as_str() {
             "--base" => base = Some(args.next().ok_or("--base needs a path")?),
             "--pinned-config" => pinned_config = true,
+            "--zero" => zero = true,
             "--expert" => expert = Some(args.next().ok_or("--expert needs an id")?),
             "--out" => out = Some(args.next().ok_or("--out needs a path")?),
             "--round-out" => round_out = Some(args.next().ok_or("--round-out needs a path")?),
@@ -114,6 +122,7 @@ fn parse_args() -> Result<Args, String> {
     Ok(Args {
         base,
         pinned_config,
+        zero,
         expert,
         out: out.ok_or("missing --out")?,
         rank,
@@ -194,10 +203,19 @@ fn main() -> Result<(), String> {
     let args = parse_args()?;
     let config = base_config(&args)?;
     let rank_usize = usize::try_from(args.rank).map_err(|_| "rank is too large")?;
-    let bytes = build_seed_adapter(&config, args.rank, args.alpha, &args.expert, args.seed)
-        .map_err(|error| error.to_string())?;
+    let bytes = if args.zero {
+        build_zero_adapter(&config, args.rank, args.alpha, &args.expert)
+    } else {
+        build_seed_adapter(&config, args.rank, args.alpha, &args.expert, args.seed)
+    }
+    .map_err(|error| error.to_string())?;
     eprintln!(
-        "INTERNAL TEST SEED (not trained): expert={} rank={} alpha={} layers={} n_embd={} q_dim={} kv_dim={} n_ff={} tensors={} bytes={}",
+        "{}: expert={} rank={} alpha={} layers={} n_embd={} q_dim={} kv_dim={} n_ff={} tensors={} bytes={}",
+        if args.zero {
+            "NO-OP ZERO ADAPTER (all A/B zero; base output unchanged)"
+        } else {
+            "INTERNAL TEST SEED (not trained)"
+        },
         args.expert,
         args.rank,
         args.alpha,

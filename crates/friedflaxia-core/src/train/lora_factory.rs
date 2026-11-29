@@ -6,7 +6,8 @@
 //! artifacts; **the weights it emits are deterministic test seeds, not trained
 //! experts**. They exercise the format, the loader and the attribution path,
 //! and carry no quality claim. A trained adapter must replace them before any
-//! quality evaluation.
+//! quality evaluation. [`build_zero_adapter`] emits an all-zero, true no-op
+//! variant with the same metadata, names and shapes.
 
 use super::rng::SplitMix64;
 use crate::gguf::writer::{Writer, WriterError};
@@ -40,18 +41,17 @@ fn nonzero(value: f32, fallback: f32) -> f32 {
 /// Build one complete F32 adapter: every LoRA module of every base layer.
 ///
 /// `A` has GGML dims `[in_dim, rank]`, `B` has `[rank, out_dim]`, with
-/// canonical names `blk.{layer}.{module}.lora_a/lora_b.weight`. Values are
-/// small N(0, 1) draws from [`SplitMix64`] scaled by `A_SCALE` / `B_SCALE`;
-/// the seed and expert id fully determine the bytes.
-pub fn build_seed_adapter(
+/// canonical names `blk.{layer}.{module}.lora_a/lora_b.weight`. `fill` supplies
+/// the A/B values; both seed and zero adapters share this layout so their
+/// metadata, names and shapes are identical.
+fn build_adapter(
     base: &DllmConfig,
     rank: u32,
     alpha: f32,
     expert: &str,
-    seed: u64,
+    mut fill: impl FnMut(&mut [f32], &mut [f32]),
 ) -> Result<Vec<u8>, WriterError> {
     let mut writer = Writer::new(rank, alpha, expert)?;
-    let mut rng = SplitMix64::new(expert_seed(seed, expert));
     let rank_usize = usize::try_from(rank).map_err(|_| WriterError::Overflow)?;
 
     for layer in 0..base.n_layer {
@@ -65,14 +65,7 @@ pub fn build_seed_adapter(
                 .ok_or(WriterError::Overflow)?;
             let mut a = vec![0.0f32; a_len];
             let mut b = vec![0.0f32; b_len];
-            rng.fill_normal(&mut a);
-            rng.fill_normal(&mut b);
-            for value in &mut a {
-                *value = nonzero(*value * A_SCALE, A_SCALE);
-            }
-            for value in &mut b {
-                *value = nonzero(*value * B_SCALE, B_SCALE);
-            }
+            fill(&mut a, &mut b);
 
             let prefix = format!("blk.{layer}.{}.", module.suffix());
             writer.add_tensor(
@@ -90,9 +83,50 @@ pub fn build_seed_adapter(
     Ok(writer.finish())
 }
 
+/// Build one complete F32 seed adapter: every LoRA module of every base layer.
+///
+/// Values are small N(0, 1) draws from [`SplitMix64`] scaled by `A_SCALE` /
+/// `B_SCALE`; the seed and expert id fully determine the bytes.
+pub fn build_seed_adapter(
+    base: &DllmConfig,
+    rank: u32,
+    alpha: f32,
+    expert: &str,
+    seed: u64,
+) -> Result<Vec<u8>, WriterError> {
+    let mut rng = SplitMix64::new(expert_seed(seed, expert));
+    build_adapter(base, rank, alpha, expert, |a, b| {
+        rng.fill_normal(a);
+        rng.fill_normal(b);
+        for value in &mut *a {
+            *value = nonzero(*value * A_SCALE, A_SCALE);
+        }
+        for value in &mut *b {
+            *value = nonzero(*value * B_SCALE, B_SCALE);
+        }
+    })
+}
+
+/// Build a true no-op adapter: the same rank/alpha/expert metadata, tensor
+/// names and shapes as [`build_seed_adapter`], but every A/B value is zero.
+///
+/// Since a LoRA delta is `(alpha / rank) * B(A x)`, all-zero A and B make the
+/// delta exactly zero, so the base model output is unchanged. This is not a
+/// trained adapter and carries no quality claim.
+pub fn build_zero_adapter(
+    base: &DllmConfig,
+    rank: u32,
+    alpha: f32,
+    expert: &str,
+) -> Result<Vec<u8>, WriterError> {
+    build_adapter(base, rank, alpha, expert, |_, _| {})
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_ALPHA, DEFAULT_RANK, DEFAULT_SEED, build_seed_adapter};
+    use super::{
+        DEFAULT_ALPHA, DEFAULT_RANK, DEFAULT_SEED, build_seed_adapter, build_zero_adapter,
+    };
 
     fn tiny_config() -> crate::models::dllm::DllmConfig {
         crate::models::dllm::DllmConfig {
@@ -121,5 +155,30 @@ mod tests {
         let gguf = crate::gguf::Gguf::parse(&bytes).unwrap();
         assert_eq!(gguf.tensor_count(), 14);
         assert!(gguf.tensor("blk.0.ffn_down.lora_b.weight").is_some());
+    }
+
+    #[test]
+    fn zero_adapter_has_the_same_contract_with_all_zero_values() {
+        let base = tiny_config();
+        let seed = build_seed_adapter(&base, 4, 8.0, "code", 1).unwrap();
+        let zero = build_zero_adapter(&base, 4, 8.0, "code").unwrap();
+        let seed_gguf = crate::gguf::Gguf::parse(&seed).unwrap();
+        let gguf = crate::gguf::Gguf::parse(&zero).unwrap();
+        assert_eq!(gguf.tensor_count(), seed_gguf.tensor_count());
+        for (key, value) in seed_gguf.metadata_entries() {
+            assert_eq!(gguf.metadata(key), Some(value), "metadata {key}");
+        }
+        assert_eq!(
+            gguf.metadata_entries().count(),
+            seed_gguf.metadata_entries().count()
+        );
+        for info in gguf.tensors() {
+            assert_eq!(info, seed_gguf.tensor(&info.name).unwrap());
+            let data = gguf.tensor_data(&zero, &info.name).unwrap();
+            assert!(
+                data.chunks_exact(4)
+                    .all(|v| f32::from_le_bytes(v.try_into().unwrap()) == 0.0)
+            );
+        }
     }
 }
