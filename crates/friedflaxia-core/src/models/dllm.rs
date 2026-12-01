@@ -423,8 +423,10 @@ impl<'a> DllmModel<'a> {
 /// Committed causal prefix of one denoising session.
 ///
 /// `hidden` is row-major `[prefix_len][n_embd]`; `k`/`v` hold the post-norms,
-/// post-RoPE rows of every layer for the same positions. Only positions that
-/// were computed causally (strictly before their step's block start) are kept.
+/// post-RoPE rows of every full-attention layer for the same positions, and
+/// `linear` holds each GDN layer's conv history and recurrent state at the
+/// same boundary. Only positions that were computed causally (strictly before
+/// their step's block start) are kept.
 #[derive(Debug, Clone)]
 pub struct PrefixCache {
     tokens: Vec<u32>,
@@ -1508,7 +1510,8 @@ fn gdn_forward_cached(
         }
         if hist_len > 0 {
             history.copy_within(qkv_dim.., 0);
-            history[(hist_len - 1) * qkv_dim..].copy_from_slice(&qkv[t * qkv_dim..(t + 1) * qkv_dim]);
+            history[(hist_len - 1) * qkv_dim..]
+                .copy_from_slice(&qkv[t * qkv_dim..(t + 1) * qkv_dim]);
         }
     }
 
@@ -1577,7 +1580,8 @@ fn gdn_forward_cached(
     for t in 0..batch {
         for h in 0..v_heads {
             let start = t * v_len + h * vdim;
-            let normed_head = rms_norm(&out[start..start + vdim], Some(&layer.out_norm), config.eps);
+            let normed_head =
+                rms_norm(&out[start..start + vdim], Some(&layer.out_norm), config.eps);
             for value in 0..vdim {
                 let gate = silu(z[t * v_len + h * vdim + value]);
                 out[start + value] = normed_head[value] * gate;
@@ -1936,9 +1940,11 @@ fn forward_hidden(
 }
 
 /// Cached forward. Only rows `[prefix..block.1)` are projected and attended;
-/// the committed prefix contributes its cached final hidden rows and its
-/// per-layer post-RoPE K/V rows. Returns the full hidden state plus the fresh
-/// K/V rows so the caller can commit the new prefix after all fallible work.
+/// the committed prefix contributes its cached final hidden rows, its
+/// per-layer post-RoPE K/V rows, and each GDN layer's conv history plus
+/// recurrent state. Returns the full hidden state, the fresh K/V rows and the
+/// GDN state captured at `block.0` so the caller can commit the new prefix
+/// after all fallible work.
 #[allow(clippy::too_many_arguments)]
 fn forward_hidden_cached(
     gguf: &Gguf,
@@ -2153,7 +2159,10 @@ impl Ord for HeapEntry {
 
 #[cfg(test)]
 mod tests {
-    use super::{DllmSession, denoise_step, softmax_stats, top_k_indices};
+    use super::{
+        DllmSession, PrefixCache, denoise_step, denoise_topk_with_session_cache_timed,
+        softmax_stats, top_k_indices,
+    };
     use crate::gguf::Gguf;
 
     const ALIGNMENT: usize = 32;
@@ -2399,6 +2408,27 @@ mod tests {
         let cached = session.denoise_step(&tokens, &positions, block).unwrap();
         let oracle = denoise_step(&gguf, &bytes, &tokens, &positions, block).unwrap();
         assert_close(&cached.logits, &oracle.logits);
+    }
+
+    #[test]
+    fn gdn_host_session_cache_reuses_state() {
+        let bytes = build_hybrid_model();
+        let gguf = Gguf::parse(&bytes).expect("parse hybrid GGUF");
+        let tokens = [1u32, 2, 3, 4, 0, 1, 2, 3];
+        let block = (2, 6);
+        let positions = [3usize, 4, 5];
+        let oracle = denoise_step(&gguf, &bytes, &tokens, &positions, block).unwrap();
+
+        // Same move-in/move-out cache the wasm binding holds across rounds.
+        let mut cache: Option<PrefixCache> = None;
+        for step in 0..2 {
+            let (output, _) = denoise_topk_with_session_cache_timed(
+                &gguf, &bytes, &tokens, &positions, block, 8, None, &mut cache,
+            )
+            .expect("host cached step");
+            assert_eq!(output.token_ids, oracle.token_ids, "step {step} diverged");
+            assert_eq!(cache.as_ref().map(PrefixCache::prefix_len), Some(2));
+        }
     }
 
     #[test]
