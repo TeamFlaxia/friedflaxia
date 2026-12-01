@@ -2090,13 +2090,42 @@ async fn project_qkv(
 ) -> Result<Qkv, ModelError> {
     let q_dim = config.q_dim();
     let kv_dim = config.kv_dim();
-    let mut q = matmul(layer.wq, normed, batch).await?;
-    let mut k = matmul(layer.wk, normed, batch).await?;
-    let mut v = matmul(layer.wv, normed, batch).await?;
-    let gate = match &layer.q_gate {
-        Some(wg) => Some(matmul(*wg, normed, batch).await?),
-        None => None,
-    };
+    // q / k / v / attn_gate are independent projections of one activation:
+    // one GPU round trip for the group, per-tensor CPU fallback.
+    let mut q = Vec::new();
+    let mut k = Vec::new();
+    let mut v = Vec::new();
+    let mut gate = None;
+    if lora.is_none() {
+        let mut tensors = vec![layer.wq, layer.wk, layer.wv];
+        if let Some(wg) = layer.q_gate {
+            tensors.push(wg);
+        }
+        if let Some(grouped) = crate::gpu::matmul_group(&tensors, normed, batch).await {
+            let mut grouped = grouped.into_iter();
+            q = grouped.next().unwrap_or_default();
+            k = grouped.next().unwrap_or_default();
+            v = grouped.next().unwrap_or_default();
+            if layer.q_gate.is_some() {
+                gate = grouped.next();
+            }
+        }
+    }
+    if q.is_empty() {
+        q = matmul(layer.wq, normed, batch).await?;
+    }
+    if k.is_empty() {
+        k = matmul(layer.wk, normed, batch).await?;
+    }
+    if v.is_empty() {
+        v = matmul(layer.wv, normed, batch).await?;
+    }
+    if gate.is_none() {
+        gate = match &layer.q_gate {
+            Some(wg) => Some(matmul(*wg, normed, batch).await?),
+            None => None,
+        };
+    }
     if let Some(lora) = lora {
         lora.apply(layer.index, LoraModule::AttnQ, normed, batch, &mut q)?;
         lora.apply(layer.index, LoraModule::AttnK, normed, batch, &mut k)?;
