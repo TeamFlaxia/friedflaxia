@@ -135,6 +135,12 @@ def main() -> None:
     parser.add_argument("model_dir", type=Path)
     parser.add_argument("out", type=Path)
     parser.add_argument("--quant", choices=["q8_0", "q4_0"], default="q4_0")
+    parser.add_argument(
+        "--embed-quant",
+        choices=["q8_0", "q4_0"],
+        default=None,
+        help="quantize token_embd (and the tied output) separately; default: --quant",
+    )
     parser.add_argument("--name", default="Qwen3.5-0.8B-diffusion")
     parser.add_argument("--mask-id", type=int, default=248077)
     args = parser.parse_args()
@@ -199,18 +205,23 @@ def main() -> None:
     writer.add_add_bos_token(False)
     writer.add_add_eos_token(False)
 
-    quantize = quantize_q8_0 if args.quant == "q8_0" else quantize_q4_0
-    raw_type = (
-        gguf.GGMLQuantizationType.Q8_0
-        if args.quant == "q8_0"
-        else gguf.GGMLQuantizationType.Q4_0
-    )
+    def quantizer(kind: str):
+        if kind == "q8_0":
+            return quantize_q8_0, gguf.GGMLQuantizationType.Q8_0
+        return quantize_q4_0, gguf.GGMLQuantizationType.Q4_0
+
+    quantize, raw_type = quantizer(args.quant)
+    embed_quant = args.embed_quant or args.quant
+    quantize_embed, raw_type_embed = quantizer(embed_quant)
+
+    def add_matrix_with(name: str, value: np.ndarray, fn, dtype) -> None:
+        matrix = np.ascontiguousarray(value, dtype=np.float32)
+        data = fn(matrix)
+        raw = np.frombuffer(data, dtype=np.uint8).reshape(matrix.shape[0], -1)
+        writer.add_tensor(name, raw, raw_dtype=dtype)
 
     def add_matrix(name: str, value: np.ndarray) -> None:
-        matrix = np.ascontiguousarray(value, dtype=np.float32)
-        data = quantize(matrix)
-        raw = np.frombuffer(data, dtype=np.uint8).reshape(matrix.shape[0], -1)
-        writer.add_tensor(name, raw, raw_dtype=raw_type)
+        add_matrix_with(name, value, quantize, raw_type)
 
     def add_vector(name: str, value: np.ndarray) -> None:
         writer.add_tensor(name, np.ascontiguousarray(value, dtype=np.float32))
@@ -220,7 +231,7 @@ def main() -> None:
         add_vector(name, np.asarray(value, dtype=np.float32) + (1.0 if centered else 0.0))
 
     embed = tensors["model.language_model.embed_tokens.weight"].copy()
-    add_matrix("token_embd.weight", embed)
+    add_matrix_with("token_embd.weight", embed, quantize_embed, raw_type_embed)
     add_vector("mask_embd.weight", embed[248063])
     add_norm("output_norm.weight", tensors["model.language_model.norm.weight"])
 
