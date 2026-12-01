@@ -2310,6 +2310,27 @@ async fn apply_ffn(
 ) -> Result<(), ModelError> {
     let width = config.n_embd;
     let ffn_in = rms_norm_batch(hidden, batch, width, Some(&layer.ffn_norm), config.eps);
+    // Full-attention layers share the same GPU-resident SwiGLU block.
+    if lora.is_none() {
+        let mut down_buf = vec![0.0f32; batch * width];
+        if crate::gpu::ffn(
+            layer.ffn_gate,
+            layer.ffn_up,
+            layer.ffn_down,
+            &ffn_in,
+            batch,
+            &mut down_buf,
+        )
+        .await
+        {
+            let tail = hidden.len().saturating_sub(down_buf.len());
+            for (value, add) in hidden.iter_mut().zip(down_buf) {
+                *value += add;
+            }
+            let _ = tail;
+            return Ok(());
+        }
+    }
     let mut grouped = matmul_group(&[layer.ffn_gate, layer.ffn_up], &ffn_in, batch)
         .await?
         .into_iter();
