@@ -854,7 +854,8 @@ async fn denoise_topk_with_lora_timed_impl(
             &rows.hidden,
             &score_positions,
             top_k,
-        )?;
+        )
+        .await?;
         output.positions = positions.to_vec();
         self.commit(tokens, block, lora, prefix, &rows);
         Ok((
@@ -1216,7 +1217,7 @@ async fn denoise_topk_with_lora_timed_impl(
     };
     let forward_ms = now_ms() - forward_started;
     let (mut output, logits_ms, topk_ms) =
-        topk_from_hidden(gguf, file, &config, &hidden, &score_positions, top_k)?;
+        topk_from_hidden(gguf, file, &config, &hidden, &score_positions, top_k).await?;
     output.positions = positions.to_vec();
     Ok((
         output,
@@ -1295,7 +1296,7 @@ const STREAM_TOPK_MAX_K: usize = 8;
 const STREAM_TOPK_CHUNK_ROWS: usize = 4096;
 
 /// Shared entry point for the free and cached top-k paths.
-fn topk_from_hidden(
+async fn topk_from_hidden(
     gguf: &Gguf,
     file: &[u8],
     config: &DllmConfig,
@@ -1304,7 +1305,7 @@ fn topk_from_hidden(
     top_k: usize,
 ) -> Result<(DenoiseTopKOutput, f64, f64), ModelError> {
     if top_k <= STREAM_TOPK_MAX_K {
-        projected_topk_streaming(gguf, file, config, hidden, positions, top_k)
+        projected_topk_streaming(gguf, file, config, hidden, positions, top_k).await
     } else {
         let started = now_ms();
         let logits = projected_logits(gguf, file, config, hidden, positions)?;
@@ -1314,6 +1315,38 @@ fn topk_from_hidden(
         let topk_ms = now_ms() - started;
         Ok((output, logits_ms, topk_ms))
     }
+}
+
+/// `TensorView::matmul_range`, but routed through the GPU backend first.
+///
+/// The vocabulary projection is the largest remaining CPU cost in a step
+/// (~0.25 GMAC per position at vocab 248320); this sends each chunk through
+/// `gpu::matmul`, which falls back to the CPU kernel per call.
+async fn matmul_range_gpu(
+    output: TensorView<'_>,
+    inputs: &[f32],
+    n_tokens: usize,
+    row_start: usize,
+    row_end: usize,
+) -> Result<Vec<f32>, ModelError> {
+    let rows = output.rows();
+    let len = output
+        .info
+        .byte_len()
+        .ok_or_else(|| ModelError::Shape("output byte_len".into()))?;
+    let stride = len / rows;
+    if stride == 0 || stride * rows != len {
+        return Err(ModelError::Shape("output stride".into()));
+    }
+    let mut info = output.info.clone();
+    info.dims[1] = (row_end - row_start) as u64;
+    // distinct GPU cache key per row chunk; the sliced bytes differ
+    info.name = format!("{}#{}-{}", info.name, row_start, row_end);
+    let view = TensorView {
+        info: &info,
+        bytes: &output.bytes[row_start * stride..row_end * stride],
+    };
+    matmul(view, inputs, n_tokens).await
 }
 
 /// Top-k over a fully materialized logits buffer (the original behavior).
@@ -1354,7 +1387,7 @@ fn topk_from_logits(
 /// directly into a bounded per-position heap and a running softmax denominator.
 /// Peak logits memory is `positions × STREAM_TOPK_CHUNK_ROWS`, not
 /// `positions × vocab_size`, and the large weight matrix is still streamed once.
-fn projected_topk_streaming(
+async fn projected_topk_streaming(
     gguf: &Gguf,
     file: &[u8],
     config: &DllmConfig,
@@ -1395,7 +1428,7 @@ fn projected_topk_streaming(
         let end = (start + STREAM_TOPK_CHUNK_ROWS).min(vocab_size);
         let chunk_rows = end - start;
         let started = now_ms();
-        let chunk = output.matmul_range(&normed, positions.len(), start, end)?;
+        let chunk = matmul_range_gpu(output, &normed, positions.len(), start, end).await?;
         logits_ms += now_ms() - started;
         let started = now_ms();
         for (row_index, row) in chunk.chunks_exact(chunk_rows).enumerate() {
