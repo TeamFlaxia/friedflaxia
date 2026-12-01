@@ -1080,6 +1080,10 @@ fn set_timings(object: &js_sys::Object, timings: DenoiseTimings) -> Result<(), J
         ("forwardMs", timings.forward_ms),
         ("logitsMs", timings.logits_ms),
         ("topkMs", timings.topk_ms),
+        ("embeddingMs", timings.embedding_ms),
+        ("linearMs", timings.linear_ms),
+        ("fullAttentionMs", timings.full_attention_ms),
+        ("ffnMs", timings.ffn_ms),
         ("totalMs", timings.total_ms()),
     ] {
         js_sys::Reflect::set(&timing, &JsValue::from_str(name), &JsValue::from_f64(value))?;

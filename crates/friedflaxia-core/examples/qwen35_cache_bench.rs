@@ -10,7 +10,9 @@
 //! same block through a `DllmSession` whose committed GDN/KV prefix is reused.
 
 use friedflaxia_core::gguf::Gguf;
-use friedflaxia_core::models::dllm::{DllmConfig, DllmSession, denoise_step, denoise_topk};
+use friedflaxia_core::models::dllm::{
+    DllmConfig, DllmSession, denoise_step, denoise_topk_with_lora_timed,
+};
 use std::env;
 use std::time::Instant;
 
@@ -75,7 +77,8 @@ fn main() {
     );
 
     let started = Instant::now();
-    let oracle = denoise_topk(&gguf, &bytes, &tokens, &positions, block, 8).expect("uncached");
+    let (oracle, _) = denoise_topk_with_lora_timed(&gguf, &bytes, &tokens, &positions, block, 8, None)
+        .expect("uncached");
     let uncached_ms = started.elapsed().as_secs_f64() * 1000.0;
 
     let mut session = DllmSession::new(&gguf, &bytes).expect("session");
@@ -87,8 +90,8 @@ fn main() {
     assert_eq!(cold.token_ids, oracle.token_ids, "cold step diverged");
 
     let started = Instant::now();
-    let warm = session
-        .denoise_topk(&tokens, &positions, block, 8)
+    let (warm, timings) = session
+        .denoise_topk_with_lora_timed(&tokens, &positions, block, 8, None)
         .expect("warm cached step");
     let warm_ms = started.elapsed().as_secs_f64() * 1000.0;
     assert_eq!(warm.token_ids, oracle.token_ids, "warm step diverged");
@@ -100,5 +103,14 @@ fn main() {
         "warm cached step ({} rows):            {warm_ms:8.1} ms  ({:.2}x faster)",
         BLOCK_END - BLOCK_START,
         uncached_ms / warm_ms.max(1e-6)
+    );
+    println!(
+        "warm stage split: embedding {:.0} ms, linear/GDN {:.0} ms, full-attn {:.0} ms, FFN {:.0} ms, logits {:.0} ms, topk {:.0} ms",
+        timings.embedding_ms,
+        timings.linear_ms,
+        timings.full_attention_ms,
+        timings.ffn_ms,
+        timings.logits_ms,
+        timings.topk_ms
     );
 }

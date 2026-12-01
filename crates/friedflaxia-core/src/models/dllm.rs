@@ -262,6 +262,11 @@ pub struct DenoiseTimings {
     pub forward_ms: f64,
     pub logits_ms: f64,
     pub topk_ms: f64,
+    /// Per-stage slice of `forward_ms` (0 for uncached free functions).
+    pub embedding_ms: f64,
+    pub linear_ms: f64,
+    pub full_attention_ms: f64,
+    pub ffn_ms: f64,
 }
 
 impl DenoiseTimings {
@@ -686,6 +691,10 @@ impl<'a> DllmSession<'a> {
                 forward_ms,
                 logits_ms,
                 topk_ms,
+                embedding_ms: rows.profile.embedding_ms,
+                linear_ms: rows.profile.linear_ms,
+                full_attention_ms: rows.profile.full_attention_ms,
+                ffn_ms: rows.profile.ffn_ms,
             },
         ))
     }
@@ -897,6 +906,10 @@ pub fn denoise_topk_with_lora_timed(
             forward_ms,
             logits_ms,
             topk_ms,
+            embedding_ms: 0.0,
+            linear_ms: 0.0,
+            full_attention_ms: 0.0,
+            ffn_ms: 0.0,
         },
     ))
 }
@@ -1201,6 +1214,15 @@ struct Qkv {
     gate: Option<Vec<f32>>,
 }
 
+/// Stage breakdown of one forward, in milliseconds.
+#[derive(Debug, Clone, Copy, Default)]
+struct ForwardProfile {
+    embedding_ms: f64,
+    linear_ms: f64,
+    full_attention_ms: f64,
+    ffn_ms: f64,
+}
+
 /// Output of a cached forward: the full hidden state plus the fresh K/V rows
 /// that a successful step may commit as new prefix.
 struct ForwardRows {
@@ -1209,6 +1231,7 @@ struct ForwardRows {
     fresh_v: Vec<Vec<f32>>,
     /// GDN state at `block.0` per layer; `None` for full-attention layers.
     linear: Vec<Option<GdnState>>,
+    profile: ForwardProfile,
 }
 
 /// Shape-checked tensors for one decoder layer. Both the uncached and the
@@ -1986,11 +2009,29 @@ fn forward_hidden_cached(
     if token_embd.cols() != width {
         return Err(ModelError::Shape("token_embd columns".into()));
     }
+    let mut profile = ForwardProfile::default();
+    let embedding_started = now_ms();
+    let mask_id = gguf
+        .metadata("qwen3.5-dllm.mask_token_id")
+        .and_then(crate::gguf::Value::as_u32)
+        .map(|id| id as usize);
+    let mask_embedding = if mask_id.is_some() && gguf.tensor("mask_embd.weight").is_some() {
+        Some(tensor(gguf, file, "mask_embd.weight")?.vec()?)
+    } else {
+        None
+    };
     let mut hidden = Vec::with_capacity((prefix + batch) * width);
     hidden.extend_from_slice(&cache.hidden[..prefix * width]);
     for token in &tokens[prefix..n] {
+        if Some(*token as usize) == mask_id {
+            if let Some(mask) = &mask_embedding {
+                hidden.extend_from_slice(mask);
+                continue;
+            }
+        }
         hidden.extend_from_slice(&token_embd.row_vec(*token as usize)?);
     }
+    profile.embedding_ms = now_ms() - embedding_started;
     hidden.resize((prefix + batch) * width, 0.0);
     let mut concat = vec![0.0f32; batch * q_dim];
     let mut activated = vec![0.0f32; batch * config.n_ff];
@@ -2001,6 +2042,7 @@ fn forward_hidden_cached(
 
     for layer in 0..config.n_layer {
         if config.is_linear(layer) {
+            let stage_started = now_ms();
             let tensors = load_linear_layer_tensors(gguf, file, config, layer)?;
             let normed = rms_norm_batch(
                 &hidden[prefix * width..],
@@ -2023,9 +2065,13 @@ fn forward_hidden_cached(
                 Some(block.0),
                 init,
             )?;
+            let ffn_started = now_ms();
+            profile.linear_ms += ffn_started - stage_started;
             apply_linear_ffn(config, &tensors, &mut hidden[prefix * width..], batch)?;
+            profile.ffn_ms += now_ms() - ffn_started;
             continue;
         }
+        let stage_started = now_ms();
         let tensors = load_layer_tensors(gguf, file, config, layer)?;
         let normed = rms_norm_batch(
             &hidden[prefix * width..],
@@ -2061,6 +2107,8 @@ fn forward_hidden_cached(
             &mut hidden[prefix * width..],
             lora,
         )?;
+        let ffn_started = now_ms();
+        profile.full_attention_ms += ffn_started - stage_started;
         apply_ffn(
             &tensors,
             config,
@@ -2069,6 +2117,7 @@ fn forward_hidden_cached(
             &mut activated,
             lora,
         )?;
+        profile.ffn_ms += now_ms() - ffn_started;
     }
     hidden.truncate(n * width);
 
@@ -2077,6 +2126,7 @@ fn forward_hidden_cached(
         fresh_k,
         fresh_v,
         linear,
+        profile,
     })
 }
 
