@@ -220,16 +220,15 @@ fn matmul_q8_i16(
     }
 
     let zero = f32x4(0.0, 0.0, 0.0, 0.0);
-    // Four rows share the same input vectors. The previous row-at-a-time
-    // loop reloaded 4x more activation vectors than weights.
+    // Eight rows share the same input vectors; activation loads drop 8x.
     for start_token in (0..n_tokens).step_by(MATMUL_TILE_TOKENS) {
     let tile = (n_tokens - start_token).min(MATMUL_TILE_TOKENS);
-    for row_start in (0..rows).step_by(4) {
-        let row_count = (rows - row_start).min(4);
-        let mut acc = [[0.0f32; MATMUL_TILE_TOKENS]; 4];
-        let mut weight_scale = [0.0f32; 4];
+    for row_start in (0..rows).step_by(8) {
+        let row_count = (rows - row_start).min(8);
+        let mut acc = [[0.0f32; MATMUL_TILE_TOKENS]; 8];
+        let mut weight_scale = [0.0f32; 8];
         for block in 0..blocks {
-            let mut weight = [[zero; 4]; 4];
+            let mut weight = [[zero; 4]; 8];
             for row in 0..row_count {
                 let bytes = &weights
                     [(row_start + row) * blocks * Q8_0_BLOCK_BYTES + block * Q8_0_BLOCK_BYTES..]
