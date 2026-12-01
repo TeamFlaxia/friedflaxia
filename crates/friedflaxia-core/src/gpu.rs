@@ -147,6 +147,48 @@ pub async fn matmul_group(
     }
 }
 
+/// Run a whole SwiGLU feed-forward block on the GPU with one readback:
+/// `gate`/`up` projections, `silu(gate) * up`, the `down` projection, and the
+/// result copied back. Returns false when the backend cannot run it.
+pub async fn ffn(
+    gate: TensorView<'_>,
+    up: TensorView<'_>,
+    down: TensorView<'_>,
+    input: &[f32],
+    n_tokens: usize,
+    out: &mut [f32],
+) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        if !imp::is_available() || n_tokens == 0 {
+            return false;
+        }
+        let cols = gate.cols();
+        if input.len() != n_tokens * cols || up.cols() != cols || down.cols() != gate.rows() {
+            return false;
+        }
+        if out.len() != n_tokens * down.rows() {
+            return false;
+        }
+        for tensor in [gate, up, down] {
+            if !matches!(tensor.info.tensor_type, crate::gguf::TensorType::Q8_0) {
+                return false;
+            }
+        }
+        let items = [
+            (gate.info.name.clone(), gate.bytes.as_ptr() as usize, gate.bytes.len(), gate.rows(), cols),
+            (up.info.name.clone(), up.bytes.as_ptr() as usize, up.bytes.len(), up.rows(), cols),
+            (down.info.name.clone(), down.bytes.as_ptr() as usize, down.bytes.len(), down.rows(), down.cols()),
+        ];
+        imp::ffn(&items, input.as_ptr() as usize, n_tokens, out.as_mut_ptr() as usize, out.len()).await
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (gate, up, down, input, n_tokens, out);
+        false
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 mod imp {
     use core::cell::RefCell;
@@ -165,6 +207,52 @@ mod imp {
 
     pub fn set_backend(backend: Option<Object>) {
         BACKEND.with(|slot| *slot.borrow_mut() = backend);
+    }
+
+    pub async fn ffn(
+        items: &[(String, usize, usize, usize, usize)],
+        acts: usize,
+        tokens: usize,
+        out: usize,
+        out_len: usize,
+    ) -> bool {
+        let Some((backend, func)) = BACKEND.with(|slot| {
+            let backend = slot.borrow().clone()?;
+            let func = Reflect::get(&backend, &JsValue::from_str("ffnChain"))
+                .ok()?
+                .dyn_into::<Function>()
+                .ok()?;
+            Some((backend, func))
+        }) else {
+            return false;
+        };
+        let array = Array::new();
+        for (key, weights, weight_bytes, rows, cols) in items {
+            let item = Array::new();
+            item.push(&JsValue::from_str(key));
+            item.push(&JsValue::from_f64(*weights as f64));
+            item.push(&JsValue::from_f64(*weight_bytes as f64));
+            item.push(&JsValue::from_f64(*rows as f64));
+            item.push(&JsValue::from_f64(*cols as f64));
+            array.push(&item);
+        }
+        let args = Array::new();
+        args.push(&array);
+        args.push(&JsValue::from_f64(acts as f64));
+        args.push(&JsValue::from_f64(tokens as f64));
+        args.push(&JsValue::from_f64(out as f64));
+        args.push(&JsValue::from_f64((out_len * 4) as f64));
+        let Ok(result) = func.apply(&backend, &args) else {
+            return false;
+        };
+        let direct = result.as_bool().unwrap_or(false);
+        let Ok(promise) = result.dyn_into::<Promise>() else {
+            return direct;
+        };
+        match JsFuture::from(promise).await {
+            Ok(value) => value.as_bool().unwrap_or(false),
+            Err(_) => false,
+        }
     }
 
     pub async fn matmul_group(

@@ -2000,6 +2000,23 @@ async fn apply_linear_ffn(
 ) -> Result<(), ModelError> {
     let width = config.n_embd;
     let ffn_in = rms_norm_batch(hidden, n, width, Some(&layer.ffn_norm), config.eps);
+    // Whole SwiGLU block on the GPU: one write, one readback.
+    let mut down_buf = vec![0.0f32; n * width];
+    if crate::gpu::ffn(
+        layer.ffn_gate,
+        layer.ffn_up,
+        layer.ffn_down,
+        &ffn_in,
+        n,
+        &mut down_buf,
+    )
+    .await
+    {
+        for (value, add) in hidden.iter_mut().zip(down_buf) {
+            *value += add;
+        }
+        return Ok(());
+    }
     let mut grouped = matmul_group(&[layer.ffn_gate, layer.ffn_up], &ffn_in, n)
         .await?
         .into_iter();
