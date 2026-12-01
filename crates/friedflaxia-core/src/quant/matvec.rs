@@ -198,10 +198,6 @@ fn matmul_q8_i16(
     n_tokens: usize,
     out: &mut [f32],
 ) {
-    use core::arch::wasm32::{
-        f32x4, i16x8_extend_high_i8x16, i16x8_extend_low_i8x16, i32x4_add,
-        i32x4_dot_i16x8, i32x4_extract_lane, v128_load,
-    };
     let blocks = cols / QK;
     let mut quantized = vec![0i16; n_tokens * cols];
     let mut scales = vec![0.0f32; n_tokens * blocks];

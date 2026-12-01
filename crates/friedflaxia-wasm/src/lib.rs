@@ -291,7 +291,7 @@ impl Engine {
     }
 
     /// One masked-diffusion denoising step returning full per-position logits.
-    pub fn denoise_step(
+    pub async fn denoise_step(
         &self,
         tokens: &[u32],
         positions: &[usize],
@@ -308,11 +308,12 @@ impl Engine {
             block,
             self.lora.as_ref(),
         )
+        .await
         .map_err(|error| EngineError::new(error.to_string()))
     }
 
     /// One denoising step returning the top-k candidates per position.
-    pub fn denoise_topk(
+    pub async fn denoise_topk(
         &self,
         tokens: &[u32],
         positions: &[usize],
@@ -331,12 +332,13 @@ impl Engine {
             top_k,
             self.lora.as_ref(),
         )
+        .await
         .map_err(|error| EngineError::new(error.to_string()))
     }
 
     /// One denoising step with per-stage timings (used by the host latency log).
     #[allow(clippy::too_many_arguments)]
-    pub fn denoise_topk_timed(
+    pub async fn denoise_topk_timed(
         &self,
         tokens: &[u32],
         positions: &[usize],
@@ -355,6 +357,7 @@ impl Engine {
             top_k,
             self.lora.as_ref(),
         )
+        .await
         .map_err(|error| EngineError::new(error.to_string()))
     }
 
@@ -470,6 +473,22 @@ fn argmax(values: &[f32]) -> Result<u32, EngineError> {
     Ok(index as u32)
 }
 
+/// Install or clear the WebGPU matmul backend (see `core::gpu`).
+///
+/// The object must expose `matmul(key, wPtr, wBytes, rows, cols, actPtr,
+/// tokens, outPtr) -> Promise<boolean>`. Passing `undefined` returns the
+/// engine to the wasm SIMD kernels.
+#[wasm_bindgen(js_name = setGpuBackend)]
+pub fn set_gpu_backend(backend: Option<js_sys::Object>) {
+    friedflaxia_core::gpu::set_backend(backend);
+}
+
+/// The module's `WebAssembly.Memory`, so the host can build zero-copy views.
+#[wasm_bindgen(js_name = wasmMemory)]
+pub fn wasm_memory() -> js_sys::Object {
+    wasm_bindgen::memory().unchecked_into()
+}
+
 #[wasm_bindgen]
 pub struct Model {
     engine: Engine,
@@ -557,7 +576,7 @@ impl Model {
     /// Returns `{ logits: Float32Array, positions: Uint32Array, confidence:
     /// Float32Array, vocabSize: number }`. `logits` is row-major
     /// `[positions.len()][vocabSize]`.
-    pub fn denoise_step(
+    pub async fn denoise_step(
         &self,
         tokens: &[u32],
         positions: &[u32],
@@ -572,6 +591,7 @@ impl Model {
                 &positions_usize,
                 (block_start as usize, block_end as usize),
             )
+            .await
             .map_err(js_error)?;
         let object = js_sys::Object::new();
         let logits = js_sys::Float32Array::from(out.logits.as_slice());
@@ -605,7 +625,7 @@ impl Model {
     /// Returns `{ positions, tokenIds, probabilities, confidence, vocabSize,
     /// topK }`. `tokenIds`/`probabilities` are row-major
     /// `[positions.len()][topK]`.
-    pub fn denoise_topk(
+    pub async fn denoise_topk(
         &self,
         tokens: &[u32],
         positions: &[u32],
@@ -622,6 +642,7 @@ impl Model {
                 (block_start as usize, block_end as usize),
                 top_k as usize,
             )
+            .await
             .map_err(js_error)?;
         let k = out.top_k;
         let positions: Vec<u32> = out.positions.iter().map(|value| *value as u32).collect();
@@ -760,7 +781,7 @@ impl DllmSession {
     /// `timing` diagnostics used by the host latency log.
     #[wasm_bindgen(js_name = denoiseTopK)]
     #[allow(clippy::too_many_arguments)]
-    pub fn denoise_topk(
+    pub async fn denoise_topk(
         &mut self,
         model: &Model,
         tokens: &[u32],
@@ -784,6 +805,7 @@ impl DllmSession {
             model.engine.lora.as_ref(),
             &mut self.cache,
         )
+        .await
         .map_err(js_error)?;
         let k = out.top_k;
         let positions_out: Vec<u32> = out.positions.iter().map(|value| *value as u32).collect();

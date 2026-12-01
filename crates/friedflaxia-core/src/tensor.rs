@@ -8,6 +8,7 @@ use crate::quant::{
 };
 use std::fmt;
 
+#[derive(Clone, Copy)]
 pub struct TensorView<'a> {
     pub info: &'a TensorInfo,
     pub bytes: &'a [u8],

@@ -43,6 +43,32 @@ fn now_ms() -> f64 {
         * 1000.0
 }
 
+/// Drive a future that never yields. Native builds never install a GPU backend
+/// so every awaited matmul resolves immediately; tests and examples keep using
+/// the synchronous entry points.
+#[cfg(not(target_arch = "wasm32"))]
+fn block_on<F: core::future::Future>(future: F) -> F::Output {
+    use core::task::{Context, Poll, Waker};
+    let mut future = core::pin::pin!(future);
+    let mut context = Context::from_waker(Waker::noop());
+    match future.as_mut().poll(&mut context) {
+        Poll::Ready(value) => value,
+        Poll::Pending => panic!("a GPU backend is only available on wasm32"),
+    }
+}
+
+/// One Q8 projection, on the GPU when a backend is installed.
+async fn matmul(
+    tensor: TensorView<'_>,
+    input: &[f32],
+    n_tokens: usize,
+) -> Result<Vec<f32>, ModelError> {
+    if let Some(out) = crate::gpu::matmul(tensor, input, n_tokens).await {
+        return Ok(out);
+    }
+    tensor.matmul(input, n_tokens).map_err(ModelError::from)
+}
+
 /// Architecture string used by Theia's pinned dLLM GGUFs.
 pub const DLLM_ARCHITECTURE: &str = "qwen3-dllm";
 /// Qwen3.5 hybrid dLLM (full attention + causal GatedDeltaNet layers).
@@ -326,7 +352,7 @@ fn validate_input(
 ///
 /// Both public entry points share this preamble so a future validation or
 /// cache change cannot drift between them.
-fn run_backbone(
+async fn run_backbone(
     gguf: &Gguf,
     file: &[u8],
     tokens: &[u32],
@@ -335,12 +361,12 @@ fn run_backbone(
     lora: Option<&LoraModel>,
 ) -> Result<(DllmConfig, Vec<f32>), ModelError> {
     let config = DllmConfig::from_gguf(gguf)?;
-    let hidden = run_backbone_with_config(gguf, file, &config, tokens, positions, block, lora)?;
+    let hidden = run_backbone_with_config(gguf, file, &config, tokens, positions, block, lora).await?;
     Ok((config, hidden))
 }
 
 /// The same preamble, with an already parsed config (for reusable handles).
-fn run_backbone_with_config(
+async fn run_backbone_with_config(
     gguf: &Gguf,
     file: &[u8],
     config: &DllmConfig,
@@ -352,7 +378,7 @@ fn run_backbone_with_config(
     validate_input(config, tokens, positions, block)?;
     // Tokens at or after block.1 cannot influence a query before block.1 under
     // the block mask, so the backbone only needs the prefix plus the block.
-    forward_hidden(gguf, file, config, &tokens[..block.1], block, lora)
+    forward_hidden(gguf, file, config, &tokens[..block.1], block, lora).await
 }
 
 /// A parsed dLLM GGUF plus its backing bytes, reusable across forwards.
@@ -379,18 +405,56 @@ impl<'a> DllmModel<'a> {
     /// Final hidden state at `position` from one base-model forward pass.
     ///
     /// See [`hidden_at`] for validation and masking semantics.
-    pub fn hidden_at(
+    #[cfg(target_arch = "wasm32")]
+pub async fn hidden_at(
+        &self,
+        tokens: &[u32],
+        block_start: usize,
+        block_end: usize,
+        position: usize,
+    ) -> Result<Vec<f32>, ModelError> { self.hidden_at_impl(tokens, block_start, block_end, position).await }
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn hidden_at(
+        &self,
+        tokens: &[u32],
+        block_start: usize,
+        block_end: usize,
+        position: usize,
+    ) -> Result<Vec<f32>, ModelError> { block_on(self.hidden_at_impl(tokens, block_start, block_end, position)) }
+
+async fn hidden_at_impl(
         &self,
         tokens: &[u32],
         block_start: usize,
         block_end: usize,
         position: usize,
     ) -> Result<Vec<f32>, ModelError> {
-        self.hidden_at_with_lora(tokens, block_start, block_end, position, None)
+        self.hidden_at_with_lora_impl(tokens, block_start, block_end, position, None).await
     }
 
     /// Like [`DllmModel::hidden_at`], with an optional LoRA adapter.
-    pub fn hidden_at_with_lora(
+    #[cfg(target_arch = "wasm32")]
+pub async fn hidden_at_with_lora(
+        &self,
+        tokens: &[u32],
+        block_start: usize,
+        block_end: usize,
+        position: usize,
+        lora: Option<&LoraModel>,
+    ) -> Result<Vec<f32>, ModelError> { self.hidden_at_with_lora_impl(tokens, block_start, block_end, position, lora).await }
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn hidden_at_with_lora(
+        &self,
+        tokens: &[u32],
+        block_start: usize,
+        block_end: usize,
+        position: usize,
+        lora: Option<&LoraModel>,
+    ) -> Result<Vec<f32>, ModelError> { block_on(self.hidden_at_with_lora_impl(tokens, block_start, block_end, position, lora)) }
+
+async fn hidden_at_with_lora_impl(
         &self,
         tokens: &[u32],
         block_start: usize,
@@ -406,7 +470,7 @@ impl<'a> DllmModel<'a> {
             &[position],
             (block_start, block_end),
             lora,
-        )?;
+        ).await?;
         let width = self.config.n_embd;
         let start = position
             .checked_mul(width)
@@ -562,18 +626,52 @@ impl<'a> DllmSession<'a> {
     }
 
     /// Like [`denoise_step`], but reuses the committed prefix.
-    pub fn denoise_step(
+    #[cfg(target_arch = "wasm32")]
+pub async fn denoise_step(
+        &mut self,
+        tokens: &[u32],
+        positions: &[usize],
+        block: (usize, usize),
+    ) -> Result<DenoiseStepOutput, ModelError> { self.denoise_step_impl(tokens, positions, block).await }
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn denoise_step(
+        &mut self,
+        tokens: &[u32],
+        positions: &[usize],
+        block: (usize, usize),
+    ) -> Result<DenoiseStepOutput, ModelError> { block_on(self.denoise_step_impl(tokens, positions, block)) }
+
+async fn denoise_step_impl(
         &mut self,
         tokens: &[u32],
         positions: &[usize],
         block: (usize, usize),
     ) -> Result<DenoiseStepOutput, ModelError> {
         let lora = self.bound_lora;
-        self.denoise_step_with_lora(tokens, positions, block, lora)
+        self.denoise_step_with_lora_impl(tokens, positions, block, lora).await
     }
 
     /// Like [`denoise_step_with_lora`], but reuses the committed prefix.
-    pub fn denoise_step_with_lora(
+    #[cfg(target_arch = "wasm32")]
+pub async fn denoise_step_with_lora(
+        &mut self,
+        tokens: &[u32],
+        positions: &[usize],
+        block: (usize, usize),
+        lora: Option<&LoraModel>,
+    ) -> Result<DenoiseStepOutput, ModelError> { self.denoise_step_with_lora_impl(tokens, positions, block, lora).await }
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn denoise_step_with_lora(
+        &mut self,
+        tokens: &[u32],
+        positions: &[usize],
+        block: (usize, usize),
+        lora: Option<&LoraModel>,
+    ) -> Result<DenoiseStepOutput, ModelError> { block_on(self.denoise_step_with_lora_impl(tokens, positions, block, lora)) }
+
+async fn denoise_step_with_lora_impl(
         &mut self,
         tokens: &[u32],
         positions: &[usize],
@@ -591,7 +689,7 @@ impl<'a> DllmSession<'a> {
             lora,
             &self.cache,
             prefix,
-        )?;
+        ).await?;
         let score_positions: Vec<usize> = if self.config.has_linear_layers() {
             positions.iter().map(|p| p.saturating_sub(1)).collect()
         } else {
@@ -616,7 +714,25 @@ impl<'a> DllmSession<'a> {
     }
 
     /// Like [`denoise_topk`], but reuses the committed prefix.
-    pub fn denoise_topk(
+    #[cfg(target_arch = "wasm32")]
+pub async fn denoise_topk(
+        &mut self,
+        tokens: &[u32],
+        positions: &[usize],
+        block: (usize, usize),
+        top_k: usize,
+    ) -> Result<DenoiseTopKOutput, ModelError> { self.denoise_topk_impl(tokens, positions, block, top_k).await }
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn denoise_topk(
+        &mut self,
+        tokens: &[u32],
+        positions: &[usize],
+        block: (usize, usize),
+        top_k: usize,
+    ) -> Result<DenoiseTopKOutput, ModelError> { block_on(self.denoise_topk_impl(tokens, positions, block, top_k)) }
+
+async fn denoise_topk_impl(
         &mut self,
         tokens: &[u32],
         positions: &[usize],
@@ -624,12 +740,32 @@ impl<'a> DllmSession<'a> {
         top_k: usize,
     ) -> Result<DenoiseTopKOutput, ModelError> {
         let lora = self.bound_lora;
-        self.denoise_topk_with_lora(tokens, positions, block, top_k, lora)
+        self.denoise_topk_with_lora_impl(tokens, positions, block, top_k, lora).await
     }
 
     /// Like [`denoise_topk_with_lora`], but reuses the committed prefix.
     #[allow(clippy::too_many_arguments)]
-    pub fn denoise_topk_with_lora(
+    #[cfg(target_arch = "wasm32")]
+pub async fn denoise_topk_with_lora(
+        &mut self,
+        tokens: &[u32],
+        positions: &[usize],
+        block: (usize, usize),
+        top_k: usize,
+        lora: Option<&LoraModel>,
+    ) -> Result<DenoiseTopKOutput, ModelError> { self.denoise_topk_with_lora_impl(tokens, positions, block, top_k, lora).await }
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn denoise_topk_with_lora(
+        &mut self,
+        tokens: &[u32],
+        positions: &[usize],
+        block: (usize, usize),
+        top_k: usize,
+        lora: Option<&LoraModel>,
+    ) -> Result<DenoiseTopKOutput, ModelError> { block_on(self.denoise_topk_with_lora_impl(tokens, positions, block, top_k, lora)) }
+
+async fn denoise_topk_with_lora_impl(
         &mut self,
         tokens: &[u32],
         positions: &[usize],
@@ -637,13 +773,34 @@ impl<'a> DllmSession<'a> {
         top_k: usize,
         lora: Option<&LoraModel>,
     ) -> Result<DenoiseTopKOutput, ModelError> {
-        self.denoise_topk_with_lora_timed(tokens, positions, block, top_k, lora)
+        self.denoise_topk_with_lora_timed_impl(tokens, positions, block, top_k, lora)
+            .await
             .map(|(output, _)| output)
     }
 
     /// [`DllmSession::denoise_topk_with_lora`] with per-stage timings.
     #[allow(clippy::too_many_arguments)]
-    pub fn denoise_topk_with_lora_timed(
+    #[cfg(target_arch = "wasm32")]
+pub async fn denoise_topk_with_lora_timed(
+        &mut self,
+        tokens: &[u32],
+        positions: &[usize],
+        block: (usize, usize),
+        top_k: usize,
+        lora: Option<&LoraModel>,
+    ) -> Result<(DenoiseTopKOutput, DenoiseTimings), ModelError> { self.denoise_topk_with_lora_timed_impl(tokens, positions, block, top_k, lora).await }
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn denoise_topk_with_lora_timed(
+        &mut self,
+        tokens: &[u32],
+        positions: &[usize],
+        block: (usize, usize),
+        top_k: usize,
+        lora: Option<&LoraModel>,
+    ) -> Result<(DenoiseTopKOutput, DenoiseTimings), ModelError> { block_on(self.denoise_topk_with_lora_timed_impl(tokens, positions, block, top_k, lora)) }
+
+async fn denoise_topk_with_lora_timed_impl(
         &mut self,
         tokens: &[u32],
         positions: &[usize],
@@ -666,7 +823,7 @@ impl<'a> DllmSession<'a> {
             lora,
             &self.cache,
             prefix,
-        )?;
+        ).await?;
         let forward_ms = now_ms() - forward_started;
         let score_positions: Vec<usize> = if self.config.has_linear_layers() {
             positions.iter().map(|p| p.saturating_sub(1)).collect()
@@ -775,6 +932,17 @@ impl<'a> DllmSession<'a> {
 /// Requires `block_start < block_end <= tokens.len()` and
 /// `position < block_end`; every token id must be inside the vocabulary and
 /// every returned activation must be finite.
+#[cfg(target_arch = "wasm32")]
+pub async fn hidden_at(
+    gguf: &Gguf,
+    file: &[u8],
+    tokens: &[u32],
+    block_start: usize,
+    block_end: usize,
+    position: usize,
+) -> Result<Vec<f32>, ModelError> { hidden_at_impl(gguf, file, tokens, block_start, block_end, position).await }
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn hidden_at(
     gguf: &Gguf,
     file: &[u8],
@@ -782,11 +950,32 @@ pub fn hidden_at(
     block_start: usize,
     block_end: usize,
     position: usize,
+) -> Result<Vec<f32>, ModelError> { block_on(hidden_at_impl(gguf, file, tokens, block_start, block_end, position)) }
+
+async fn hidden_at_impl(
+    gguf: &Gguf,
+    file: &[u8],
+    tokens: &[u32],
+    block_start: usize,
+    block_end: usize,
+    position: usize,
 ) -> Result<Vec<f32>, ModelError> {
-    hidden_at_with_lora(gguf, file, tokens, block_start, block_end, position, None)
+    hidden_at_with_lora_impl(gguf, file, tokens, block_start, block_end, position, None).await
 }
 
 /// Like [`hidden_at`], with an optional LoRA adapter applied to projections.
+#[cfg(target_arch = "wasm32")]
+pub async fn hidden_at_with_lora(
+    gguf: &Gguf,
+    file: &[u8],
+    tokens: &[u32],
+    block_start: usize,
+    block_end: usize,
+    position: usize,
+    lora: Option<&LoraModel>,
+) -> Result<Vec<f32>, ModelError> { hidden_at_with_lora_impl(gguf, file, tokens, block_start, block_end, position, lora).await }
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn hidden_at_with_lora(
     gguf: &Gguf,
     file: &[u8],
@@ -795,22 +984,63 @@ pub fn hidden_at_with_lora(
     block_end: usize,
     position: usize,
     lora: Option<&LoraModel>,
+) -> Result<Vec<f32>, ModelError> { block_on(hidden_at_with_lora_impl(gguf, file, tokens, block_start, block_end, position, lora)) }
+
+async fn hidden_at_with_lora_impl(
+    gguf: &Gguf,
+    file: &[u8],
+    tokens: &[u32],
+    block_start: usize,
+    block_end: usize,
+    position: usize,
+    lora: Option<&LoraModel>,
 ) -> Result<Vec<f32>, ModelError> {
-    DllmModel::new(gguf, file)?.hidden_at_with_lora(tokens, block_start, block_end, position, lora)
+    DllmModel::new(gguf, file)?
+        .hidden_at_with_lora_impl(tokens, block_start, block_end, position, lora)
+        .await
 }
 
 /// One denoising step over `tokens`, returning full logits for `positions`.
+#[cfg(target_arch = "wasm32")]
+pub async fn denoise_step(
+    gguf: &Gguf,
+    file: &[u8],
+    tokens: &[u32],
+    positions: &[usize],
+    block: (usize, usize),
+) -> Result<DenoiseStepOutput, ModelError> { denoise_step_impl(gguf, file, tokens, positions, block).await }
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn denoise_step(
     gguf: &Gguf,
     file: &[u8],
     tokens: &[u32],
     positions: &[usize],
     block: (usize, usize),
+) -> Result<DenoiseStepOutput, ModelError> { block_on(denoise_step_impl(gguf, file, tokens, positions, block)) }
+
+async fn denoise_step_impl(
+    gguf: &Gguf,
+    file: &[u8],
+    tokens: &[u32],
+    positions: &[usize],
+    block: (usize, usize),
 ) -> Result<DenoiseStepOutput, ModelError> {
-    denoise_step_with_lora(gguf, file, tokens, positions, block, None)
+    denoise_step_with_lora_impl(gguf, file, tokens, positions, block, None).await
 }
 
 /// Like [`denoise_step`], with an optional LoRA adapter applied to projections.
+#[cfg(target_arch = "wasm32")]
+pub async fn denoise_step_with_lora(
+    gguf: &Gguf,
+    file: &[u8],
+    tokens: &[u32],
+    positions: &[usize],
+    block: (usize, usize),
+    lora: Option<&LoraModel>,
+) -> Result<DenoiseStepOutput, ModelError> { denoise_step_with_lora_impl(gguf, file, tokens, positions, block, lora).await }
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn denoise_step_with_lora(
     gguf: &Gguf,
     file: &[u8],
@@ -818,8 +1048,17 @@ pub fn denoise_step_with_lora(
     positions: &[usize],
     block: (usize, usize),
     lora: Option<&LoraModel>,
+) -> Result<DenoiseStepOutput, ModelError> { block_on(denoise_step_with_lora_impl(gguf, file, tokens, positions, block, lora)) }
+
+async fn denoise_step_with_lora_impl(
+    gguf: &Gguf,
+    file: &[u8],
+    tokens: &[u32],
+    positions: &[usize],
+    block: (usize, usize),
+    lora: Option<&LoraModel>,
 ) -> Result<DenoiseStepOutput, ModelError> {
-    let (config, hidden) = run_backbone(gguf, file, tokens, positions, block, lora)?;
+    let (config, hidden) = run_backbone(gguf, file, tokens, positions, block, lora).await?;
     let score_positions: Vec<usize> = if config.has_linear_layers() {
         positions.iter().map(|p| p.saturating_sub(1)).collect()
     } else {
@@ -847,6 +1086,17 @@ pub fn denoise_step_with_lora(
 /// This is the shape the Theia workload needs: a 4B model's vocabulary is large
 /// enough that shipping full logits for every position wastes memory and
 /// bandwidth, while the host only merges a handful of candidates.
+#[cfg(target_arch = "wasm32")]
+pub async fn denoise_topk(
+    gguf: &Gguf,
+    file: &[u8],
+    tokens: &[u32],
+    positions: &[usize],
+    block: (usize, usize),
+    top_k: usize,
+) -> Result<DenoiseTopKOutput, ModelError> { denoise_topk_impl(gguf, file, tokens, positions, block, top_k).await }
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn denoise_topk(
     gguf: &Gguf,
     file: &[u8],
@@ -854,12 +1104,33 @@ pub fn denoise_topk(
     positions: &[usize],
     block: (usize, usize),
     top_k: usize,
+) -> Result<DenoiseTopKOutput, ModelError> { block_on(denoise_topk_impl(gguf, file, tokens, positions, block, top_k)) }
+
+async fn denoise_topk_impl(
+    gguf: &Gguf,
+    file: &[u8],
+    tokens: &[u32],
+    positions: &[usize],
+    block: (usize, usize),
+    top_k: usize,
 ) -> Result<DenoiseTopKOutput, ModelError> {
-    denoise_topk_with_lora(gguf, file, tokens, positions, block, top_k, None)
+    denoise_topk_with_lora_impl(gguf, file, tokens, positions, block, top_k, None).await
 }
 
 /// Like [`denoise_topk`], with an optional LoRA adapter applied to projections.
 #[allow(clippy::too_many_arguments)]
+#[cfg(target_arch = "wasm32")]
+pub async fn denoise_topk_with_lora(
+    gguf: &Gguf,
+    file: &[u8],
+    tokens: &[u32],
+    positions: &[usize],
+    block: (usize, usize),
+    top_k: usize,
+    lora: Option<&LoraModel>,
+) -> Result<DenoiseTopKOutput, ModelError> { denoise_topk_with_lora_impl(gguf, file, tokens, positions, block, top_k, lora).await }
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn denoise_topk_with_lora(
     gguf: &Gguf,
     file: &[u8],
@@ -868,14 +1139,46 @@ pub fn denoise_topk_with_lora(
     block: (usize, usize),
     top_k: usize,
     lora: Option<&LoraModel>,
+) -> Result<DenoiseTopKOutput, ModelError> { block_on(denoise_topk_with_lora_impl(gguf, file, tokens, positions, block, top_k, lora)) }
+
+async fn denoise_topk_with_lora_impl(
+    gguf: &Gguf,
+    file: &[u8],
+    tokens: &[u32],
+    positions: &[usize],
+    block: (usize, usize),
+    top_k: usize,
+    lora: Option<&LoraModel>,
 ) -> Result<DenoiseTopKOutput, ModelError> {
-    denoise_topk_with_lora_timed(gguf, file, tokens, positions, block, top_k, lora)
+    denoise_topk_with_lora_timed_impl(gguf, file, tokens, positions, block, top_k, lora).await
         .map(|(output, _)| output)
 }
 
 /// [`denoise_topk_with_lora`] plus per-stage timings for latency diagnostics.
 #[allow(clippy::too_many_arguments)]
+#[cfg(target_arch = "wasm32")]
+pub async fn denoise_topk_with_lora_timed(
+    gguf: &Gguf,
+    file: &[u8],
+    tokens: &[u32],
+    positions: &[usize],
+    block: (usize, usize),
+    top_k: usize,
+    lora: Option<&LoraModel>,
+) -> Result<(DenoiseTopKOutput, DenoiseTimings), ModelError> { denoise_topk_with_lora_timed_impl(gguf, file, tokens, positions, block, top_k, lora).await }
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn denoise_topk_with_lora_timed(
+    gguf: &Gguf,
+    file: &[u8],
+    tokens: &[u32],
+    positions: &[usize],
+    block: (usize, usize),
+    top_k: usize,
+    lora: Option<&LoraModel>,
+) -> Result<(DenoiseTopKOutput, DenoiseTimings), ModelError> { block_on(denoise_topk_with_lora_timed_impl(gguf, file, tokens, positions, block, top_k, lora)) }
+
+async fn denoise_topk_with_lora_timed_impl(
     gguf: &Gguf,
     file: &[u8],
     tokens: &[u32],
@@ -888,7 +1191,7 @@ pub fn denoise_topk_with_lora_timed(
         return Err(ModelError::Invalid("top_k must be at least 1"));
     }
     let forward_started = now_ms();
-    let (config, hidden) = run_backbone(gguf, file, tokens, positions, block, lora)?;
+    let (config, hidden) = run_backbone(gguf, file, tokens, positions, block, lora).await?;
     let score_positions: Vec<usize> = if config.has_linear_layers() {
         positions.iter().map(|p| p.saturating_sub(1)).collect()
     } else {
@@ -916,7 +1219,31 @@ pub fn denoise_topk_with_lora_timed(
 /// on a fresh session and is filled after a successful step, so consecutive
 /// rounds on one canvas reuse the committed causal prefix.
 #[allow(clippy::too_many_arguments)]
+#[cfg(target_arch = "wasm32")]
+pub async fn denoise_topk_with_session_cache_timed(
+    gguf: &Gguf,
+    file: &[u8],
+    tokens: &[u32],
+    positions: &[usize],
+    block: (usize, usize),
+    top_k: usize,
+    lora: Option<&LoraModel>,
+    cache: &mut Option<PrefixCache>,
+) -> Result<(DenoiseTopKOutput, DenoiseTimings), ModelError> { denoise_topk_with_session_cache_timed_impl(gguf, file, tokens, positions, block, top_k, lora, cache).await }
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn denoise_topk_with_session_cache_timed(
+    gguf: &Gguf,
+    file: &[u8],
+    tokens: &[u32],
+    positions: &[usize],
+    block: (usize, usize),
+    top_k: usize,
+    lora: Option<&LoraModel>,
+    cache: &mut Option<PrefixCache>,
+) -> Result<(DenoiseTopKOutput, DenoiseTimings), ModelError> { block_on(denoise_topk_with_session_cache_timed_impl(gguf, file, tokens, positions, block, top_k, lora, cache)) }
+
+async fn denoise_topk_with_session_cache_timed_impl(
     gguf: &Gguf,
     file: &[u8],
     tokens: &[u32],
@@ -936,7 +1263,9 @@ pub fn denoise_topk_with_session_cache_timed(
     // The adapter is passed per step; a constructor-bound adapter would only
     // duplicate that identity, so the session is created unbound.
     let mut session = DllmSession::with_cache(gguf, file, owned, None)?;
-    let result = session.denoise_topk_with_lora_timed(tokens, positions, block, top_k, lora);
+    let result = session
+        .denoise_topk_with_lora_timed_impl(tokens, positions, block, top_k, lora)
+        .await;
     *cache = Some(session.into_cache());
     result
 }
@@ -1441,14 +1770,16 @@ fn softplus(x: f32) -> f32 {
 ///   S += beta * k outer v_new
 ///   o = S^T q
 /// The full-attention layers provide the bidirectional part under the block mask.
-fn gdn_forward(
+async fn gdn_forward(
     config: &DllmConfig,
     layer: &LinearLayerTensors<'_>,
     normed: &[f32],
     hidden: &mut [f32],
     n: usize,
 ) -> Result<(), ModelError> {
-    gdn_forward_cached(config, layer, normed, hidden, n, 0, None, None).map(|_| ())
+    gdn_forward_cached(config, layer, normed, hidden, n, 0, None, None)
+        .await
+        .map(|_| ())
 }
 
 /// One GDN layer over `batch` rows beginning at absolute position `first`.
@@ -1459,7 +1790,7 @@ fn gdn_forward(
 /// fallible work succeeds. Rows after `capture_at` are still evaluated (the
 /// active block needs them) but never influence the returned snapshot.
 #[allow(clippy::too_many_arguments)]
-fn gdn_forward_cached(
+async fn gdn_forward_cached(
     config: &DllmConfig,
     layer: &LinearLayerTensors<'_>,
     normed: &[f32],
@@ -1482,13 +1813,13 @@ fn gdn_forward_cached(
     if hidden.len() != batch * config.n_embd {
         return Err(ModelError::Shape(format!("{} hidden length", layer.name)));
     }
-    let qkv = layer.w_qkv.matmul(normed, batch)?;
+    let qkv = matmul(layer.w_qkv, normed, batch).await?;
     if qkv.len() != batch * qkv_dim {
         return Err(ModelError::Shape(format!("{} qkv length", layer.name)));
     }
-    let beta_raw = layer.w_b.matmul(normed, batch)?;
-    let a_raw = layer.w_a.matmul(normed, batch)?;
-    let z = layer.w_z.matmul(normed, batch)?;
+    let beta_raw = matmul(layer.w_b, normed, batch).await?;
+    let a_raw = matmul(layer.w_a, normed, batch).await?;
+    let z = matmul(layer.w_z, normed, batch).await?;
     if beta_raw.len() != batch * v_heads
         || a_raw.len() != batch * v_heads
         || z.len() != batch * v_len
@@ -1627,7 +1958,7 @@ fn gdn_forward_cached(
             }
         }
     }
-    let projected = layer.w_out.matmul(&out, batch)?;
+    let projected = matmul(layer.w_out, &out, batch).await?;
     if projected.len() != hidden.len() {
         return Err(ModelError::Shape(format!("{} linear output", layer.name)));
     }
@@ -1637,7 +1968,7 @@ fn gdn_forward_cached(
     Ok(captured)
 }
 
-fn apply_linear_ffn(
+async fn apply_linear_ffn(
     config: &DllmConfig,
     layer: &LinearLayerTensors<'_>,
     hidden: &mut [f32],
@@ -1645,11 +1976,11 @@ fn apply_linear_ffn(
 ) -> Result<(), ModelError> {
     let width = config.n_embd;
     let ffn_in = rms_norm_batch(hidden, n, width, Some(&layer.ffn_norm), config.eps);
-    let gate = layer.ffn_gate.matmul(&ffn_in, n)?;
-    let up = layer.ffn_up.matmul(&ffn_in, n)?;
+    let gate = matmul(layer.ffn_gate, &ffn_in, n).await?;
+    let up = matmul(layer.ffn_up, &ffn_in, n).await?;
     let mut activated = gate;
     simd::silu_mul_in_place(&mut activated, &up);
-    let down = layer.ffn_down.matmul(&activated, n)?;
+    let down = matmul(layer.ffn_down, &activated, n).await?;
     for (value, add) in hidden.iter_mut().zip(down) {
         *value += add;
     }
@@ -1673,7 +2004,7 @@ fn block_key_end(query: usize, block: (usize, usize)) -> usize {
 /// `normed` holds `batch` rows: the caller's real rows plus, in the cached
 /// path, an optional unused padding row that keeps the matmul batch shape (and
 /// therefore its arithmetic) identical to the uncached path.
-fn project_qkv(
+async fn project_qkv(
     layer: &LayerTensors<'_>,
     config: &DllmConfig,
     normed: &[f32],
@@ -1682,11 +2013,11 @@ fn project_qkv(
 ) -> Result<Qkv, ModelError> {
     let q_dim = config.q_dim();
     let kv_dim = config.kv_dim();
-    let mut q = layer.wq.matmul(normed, batch)?;
-    let mut k = layer.wk.matmul(normed, batch)?;
-    let mut v = layer.wv.matmul(normed, batch)?;
+    let mut q = matmul(layer.wq, normed, batch).await?;
+    let mut k = matmul(layer.wk, normed, batch).await?;
+    let mut v = matmul(layer.wv, normed, batch).await?;
     let gate = match &layer.q_gate {
-        Some(wg) => Some(wg.matmul(normed, batch)?),
+        Some(wg) => Some(matmul(*wg, normed, batch).await?),
         None => None,
     };
     if let Some(lora) = lora {
@@ -1819,7 +2150,7 @@ fn attention_round(
 
 /// Attention projection, LoRA and residual add. `hidden` is the slice of rows
 /// this call owns (all rows uncached, only the fresh rows cached).
-fn apply_attention_output(
+async fn apply_attention_output(
     layer: &LayerTensors<'_>,
     config: &DllmConfig,
     concat: &[f32],
@@ -1839,7 +2170,7 @@ fn apply_attention_output(
     } else {
         concat
     };
-    let mut projected = layer.wo.matmul(concat, batch)?;
+    let mut projected = matmul(layer.wo, concat, batch).await?;
     if let Some(lora) = lora {
         lora.apply(
             layer.index,
@@ -1863,7 +2194,7 @@ fn apply_attention_output(
 }
 
 /// SwiGLU FFN, LoRA and residual add, in the same order as the original pass.
-fn apply_ffn(
+async fn apply_ffn(
     layer: &LayerTensors<'_>,
     config: &DllmConfig,
     hidden: &mut [f32],
@@ -1873,15 +2204,15 @@ fn apply_ffn(
 ) -> Result<(), ModelError> {
     let width = config.n_embd;
     let ffn_in = rms_norm_batch(hidden, batch, width, Some(&layer.ffn_norm), config.eps);
-    let mut gate = layer.ffn_gate.matmul(&ffn_in, batch)?;
-    let mut up = layer.ffn_up.matmul(&ffn_in, batch)?;
+    let mut gate = matmul(layer.ffn_gate, &ffn_in, batch).await?;
+    let mut up = matmul(layer.ffn_up, &ffn_in, batch).await?;
     if let Some(lora) = lora {
         lora.apply(layer.index, LoraModule::FfnGate, &ffn_in, batch, &mut gate)?;
         lora.apply(layer.index, LoraModule::FfnUp, &ffn_in, batch, &mut up)?;
     }
     activated.copy_from_slice(&gate);
     simd::silu_mul_in_place(activated, &up);
-    let mut down = layer.ffn_down.matmul(activated, batch)?;
+    let mut down = matmul(layer.ffn_down, activated, batch).await?;
     if let Some(lora) = lora {
         lora.apply(
             layer.index,
@@ -1904,7 +2235,7 @@ fn apply_ffn(
 /// Full block-masked forward, used by the original free functions. Its
 /// arithmetic and output are unchanged by the cache work; all per-layer work
 /// now goes through the helpers shared with `forward_hidden_cached`.
-fn forward_hidden(
+async fn forward_hidden(
     gguf: &Gguf,
     file: &[u8],
     config: &DllmConfig,
@@ -1946,13 +2277,13 @@ fn forward_hidden(
         if config.is_linear(layer) {
             let tensors = load_linear_layer_tensors(gguf, file, config, layer)?;
             let normed = rms_norm_batch(&hidden, n, width, Some(&tensors.attn_norm), config.eps);
-            gdn_forward(config, &tensors, &normed, &mut hidden, n)?;
-            apply_linear_ffn(config, &tensors, &mut hidden, n)?;
+            gdn_forward(config, &tensors, &normed, &mut hidden, n).await?;
+            apply_linear_ffn(config, &tensors, &mut hidden, n).await?;
             continue;
         }
         let tensors = load_layer_tensors(gguf, file, config, layer)?;
         let normed = rms_norm_batch(&hidden, n, width, Some(&tensors.attn_norm), config.eps);
-        let Qkv { mut q, mut k, v, gate } = project_qkv(&tensors, config, &normed, n, lora)?;
+        let Qkv { mut q, mut k, v, gate } = project_qkv(&tensors, config, &normed, n, lora).await?;
         normalize_and_rope_qk(config, &tensors, &mut q, &mut k, 0, n);
         attention_round(
             config,
@@ -1968,8 +2299,8 @@ fn forward_hidden(
             &mut concat,
             &mut scores,
         );
-        apply_attention_output(&tensors, config, &concat, gate.as_deref(), n, &mut hidden, lora)?;
-        apply_ffn(&tensors, config, &mut hidden, n, &mut activated, lora)?;
+        apply_attention_output(&tensors, config, &concat, gate.as_deref(), n, &mut hidden, lora).await?;
+        apply_ffn(&tensors, config, &mut hidden, n, &mut activated, lora).await?;
     }
 
     Ok(hidden)
@@ -1982,7 +2313,7 @@ fn forward_hidden(
 /// GDN state captured at `block.0` so the caller can commit the new prefix
 /// after all fallible work.
 #[allow(clippy::too_many_arguments)]
-fn forward_hidden_cached(
+async fn forward_hidden_cached(
     gguf: &Gguf,
     file: &[u8],
     config: &DllmConfig,
@@ -2062,10 +2393,10 @@ fn forward_hidden_cached(
                 prefix,
                 Some(block.0),
                 init,
-            )?;
+            ).await?;
             let ffn_started = now_ms();
             profile.linear_ms += ffn_started - stage_started;
-            apply_linear_ffn(config, &tensors, &mut hidden[prefix * width..], batch)?;
+            apply_linear_ffn(config, &tensors, &mut hidden[prefix * width..], batch).await?;
             profile.ffn_ms += now_ms() - ffn_started;
             continue;
         }
@@ -2078,7 +2409,7 @@ fn forward_hidden_cached(
             Some(&tensors.attn_norm),
             config.eps,
         );
-        let Qkv { mut q, mut k, v, gate } = project_qkv(&tensors, config, &normed, batch, lora)?;
+        let Qkv { mut q, mut k, v, gate } = project_qkv(&tensors, config, &normed, batch, lora).await?;
         normalize_and_rope_qk(config, &tensors, &mut q, &mut k, prefix, rows);
         fresh_k[layer].copy_from_slice(&k[..rows * kv_dim]);
         fresh_v[layer].copy_from_slice(&v[..rows * kv_dim]);
@@ -2104,7 +2435,7 @@ fn forward_hidden_cached(
             batch,
             &mut hidden[prefix * width..],
             lora,
-        )?;
+        ).await?;
         let ffn_started = now_ms();
         profile.full_attention_ms += ffn_started - stage_started;
         apply_ffn(
@@ -2114,7 +2445,7 @@ fn forward_hidden_cached(
             batch,
             &mut activated,
             lora,
-        )?;
+        ).await?;
         profile.ffn_ms += now_ms() - ffn_started;
     }
     hidden.truncate(n * width);

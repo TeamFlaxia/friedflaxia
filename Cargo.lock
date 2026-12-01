@@ -57,6 +57,8 @@ dependencies = [
  "js-sys",
  "libm",
  "serde_json",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
 ]
 
 [[package]]
