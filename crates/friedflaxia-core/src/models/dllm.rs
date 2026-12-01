@@ -18,9 +18,7 @@ use super::ModelError;
 use super::lora::{LoraModel, LoraModule};
 use crate::gguf::{Gguf, ModelConfig};
 use crate::simd;
-use crate::ops::{
-    rms_norm, rms_norm_batch, rope_neox_partial_inplace, silu, softmax_in_place,
-};
+use crate::ops::{rms_norm, rms_norm_batch, rope_neox_partial_inplace, softmax_in_place};
 use crate::tensor::{TensorView, tensor};
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashSet};
@@ -948,7 +946,7 @@ pub fn denoise_topk_with_session_cache_timed(
 const STREAM_TOPK_MAX_K: usize = 8;
 /// Vocabulary rows projected per streaming chunk. 512 rows × 32 positions is
 /// 64 KiB of logits, independent of a 150k-entry vocabulary.
-const STREAM_TOPK_CHUNK_ROWS: usize = 512;
+const STREAM_TOPK_CHUNK_ROWS: usize = 4096;
 
 /// Shared entry point for the free and cached top-k paths.
 fn topk_from_hidden(
@@ -1532,7 +1530,7 @@ fn gdn_forward_cached(
                 };
                 sum += layer.conv[channel * kernel + j] * value;
             }
-            conved[t * qkv_dim + channel] = silu(sum);
+            conved[t * qkv_dim + channel] = sum;
         }
         if hist_len > 0 {
             history.copy_within(qkv_dim.., 0);
@@ -1541,6 +1539,7 @@ fn gdn_forward_cached(
         }
     }
 
+    simd::silu_in_place(&mut conved);
     let mut out = vec![0.0f32; batch * v_len];
     let mut q_norm = vec![0.0f32; kdim];
     let mut k_norm = vec![0.0f32; kdim];
@@ -1615,14 +1614,16 @@ fn gdn_forward_cached(
     }
 
     // RMSNormGated (silu) then out_proj with residual.
+    let mut gate_buf = vec![0.0f32; vdim];
     for t in 0..batch {
         for h in 0..v_heads {
             let start = t * v_len + h * vdim;
             let normed_head =
                 rms_norm(&out[start..start + vdim], Some(&layer.out_norm), config.eps);
+            gate_buf.copy_from_slice(&z[start..start + vdim]);
+            simd::silu_in_place(&mut gate_buf);
             for value in 0..vdim {
-                let gate = silu(z[t * v_len + h * vdim + value]);
-                out[start + value] = normed_head[value] * gate;
+                out[start + value] = normed_head[value] * gate_buf[value];
             }
         }
     }
@@ -1646,10 +1647,8 @@ fn apply_linear_ffn(
     let ffn_in = rms_norm_batch(hidden, n, width, Some(&layer.ffn_norm), config.eps);
     let gate = layer.ffn_gate.matmul(&ffn_in, n)?;
     let up = layer.ffn_up.matmul(&ffn_in, n)?;
-    let mut activated = vec![0.0f32; n * config.n_ff];
-    for (index, (gate, up)) in gate.iter().zip(&up).enumerate() {
-        activated[index] = silu(*gate) * up;
-    }
+    let mut activated = gate;
+    simd::silu_mul_in_place(&mut activated, &up);
     let down = layer.ffn_down.matmul(&activated, n)?;
     for (value, add) in hidden.iter_mut().zip(down) {
         *value += add;
@@ -1880,9 +1879,8 @@ fn apply_ffn(
         lora.apply(layer.index, LoraModule::FfnGate, &ffn_in, batch, &mut gate)?;
         lora.apply(layer.index, LoraModule::FfnUp, &ffn_in, batch, &mut up)?;
     }
-    for (index, (gate, up)) in gate.iter().zip(&up).enumerate() {
-        activated[index] = silu(*gate) * up;
-    }
+    activated.copy_from_slice(&gate);
+    simd::silu_mul_in_place(activated, &up);
     let mut down = layer.ffn_down.matmul(activated, batch)?;
     if let Some(lora) = lora {
         lora.apply(
