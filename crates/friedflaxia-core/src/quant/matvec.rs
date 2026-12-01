@@ -183,6 +183,83 @@ unsafe fn dequantize_q8_wasm(q8: *const u8, out: *mut f32) {
     }
 }
 
+
+/// Q8_0 weights × per-block i16 activations, using wasm `i32x4.dot_i16x8_s`.
+///
+/// Activation blocks are quantized once per matmul call and reused by every
+/// row. The weight block is widened once per row/block and reused by every
+/// token. The final scale is `weight_scale * activation_scale`.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+fn matmul_q8_i16(
+    weights: &[u8],
+    rows: usize,
+    cols: usize,
+    inputs: &[f32],
+    n_tokens: usize,
+    out: &mut [f32],
+) {
+    use core::arch::wasm32::{
+        i16x8_extend_high_i8x16, i16x8_extend_low_i8x16,
+        i32x4_add, i32x4_dot_i16x8, i32x4_extract_lane, v128_load,
+    };
+    let blocks = cols / QK;
+    let mut quantized = vec![0i16; n_tokens * cols];
+    let mut scales = vec![0.0f32; n_tokens * blocks];
+    for token in 0..n_tokens {
+        for block in 0..blocks {
+            let source = &inputs[token * cols + block * QK..][..QK];
+            let max = source.iter().fold(0.0f32, |max, value| max.max(value.abs()));
+            let scale = if max > 0.0 { max / 32767.0 } else { 1.0 };
+            let inv = if max > 0.0 { 32767.0 / max } else { 0.0 };
+            scales[token * blocks + block] = scale;
+            let dest = &mut quantized[token * cols + block * QK..][..QK];
+            for (dest, value) in dest.iter_mut().zip(source) {
+                *dest = (value * inv).round().clamp(-32767.0, 32767.0) as i16;
+            }
+        }
+    }
+
+    for start_token in (0..n_tokens).step_by(MATMUL_TILE_TOKENS) {
+        let tile = (n_tokens - start_token).min(MATMUL_TILE_TOKENS);
+        for row in 0..rows {
+            let row_bytes = &weights[row * blocks * Q8_0_BLOCK_BYTES..];
+            let mut acc = [0.0f32; MATMUL_TILE_TOKENS];
+            for block in 0..blocks {
+                let bytes = &row_bytes[block * Q8_0_BLOCK_BYTES..][..Q8_0_BLOCK_BYTES];
+                let scale = f16_to_f32(u16::from_le_bytes([bytes[0], bytes[1]]));
+                let packed0 = unsafe { v128_load(bytes.as_ptr().add(2).cast()) };
+                let packed1 = unsafe { v128_load(bytes.as_ptr().add(18).cast()) };
+                let w0 = i16x8_extend_low_i8x16(packed0);
+                let w1 = i16x8_extend_high_i8x16(packed0);
+                let w2 = i16x8_extend_low_i8x16(packed1);
+                let w3 = i16x8_extend_high_i8x16(packed1);
+                for index in 0..tile {
+                    let token = start_token + index;
+                    let base = token * cols + block * QK;
+                    let x0 = unsafe { v128_load(quantized.as_ptr().add(base).cast()) };
+                    let x1 = unsafe { v128_load(quantized.as_ptr().add(base + 8).cast()) };
+                    let x2 = unsafe { v128_load(quantized.as_ptr().add(base + 16).cast()) };
+                    let x3 = unsafe { v128_load(quantized.as_ptr().add(base + 24).cast()) };
+                    let mut dot = i32x4_dot_i16x8(w0, x0);
+                    dot = i32x4_add(dot, i32x4_dot_i16x8(w1, x1));
+                    dot = i32x4_add(dot, i32x4_dot_i16x8(w2, x2));
+                    dot = i32x4_add(dot, i32x4_dot_i16x8(w3, x3));
+                    let sum = i32x4_extract_lane::<0>(dot)
+                        + i32x4_extract_lane::<1>(dot)
+                        + i32x4_extract_lane::<2>(dot)
+                        + i32x4_extract_lane::<3>(dot);
+                    acc[index] += scale
+                        * scales[token * blocks + block]
+                        * sum as f32;
+                }
+            }
+            for index in 0..tile {
+                out[(start_token + index) * rows + row] = acc[index];
+            }
+        }
+    }
+}
+
 /// Batched Q8_0 matmul: `out[token * rows + row] = dot(weights[row], inputs[token])`.
 ///
 /// The loop order is the whole point: one quantized weight block is dequantized
@@ -211,6 +288,13 @@ pub fn matmul_q8_0(
         let result = matvec_q8_0(weights, rows, cols, inputs)?;
         out.copy_from_slice(&result);
         return Ok(());
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        if simd::is_enabled() {
+            matmul_q8_i16(weights, rows, cols, inputs, n_tokens, out);
+            return Ok(());
+        }
     }
     // Every (token, row) is written exactly once below, so the output does not
     // need a separate zeroing pass.
