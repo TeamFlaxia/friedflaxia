@@ -219,59 +219,111 @@ fn matmul_q8_i16(
         }
     }
 
-    let zero = f32x4(0.0, 0.0, 0.0, 0.0);
-    // Eight rows share the same input vectors; activation loads drop 8x.
-    for start_token in (0..n_tokens).step_by(MATMUL_TILE_TOKENS) {
-    let tile = (n_tokens - start_token).min(MATMUL_TILE_TOKENS);
-    for row_start in (0..rows).step_by(8) {
-        let row_count = (rows - row_start).min(8);
-        let mut acc = [[0.0f32; MATMUL_TILE_TOKENS]; 8];
-        let mut weight_scale = [0.0f32; 8];
-        for block in 0..blocks {
-            let mut weight = [[zero; 4]; 8];
-            for row in 0..row_count {
-                let bytes = &weights
-                    [(row_start + row) * blocks * Q8_0_BLOCK_BYTES + block * Q8_0_BLOCK_BYTES..]
-                    [..Q8_0_BLOCK_BYTES];
-                weight_scale[row] = f16_to_f32(u16::from_le_bytes([bytes[0], bytes[1]]));
-                let packed0 = unsafe { v128_load(bytes.as_ptr().add(2).cast()) };
-                let packed1 = unsafe { v128_load(bytes.as_ptr().add(18).cast()) };
-                weight[row] = [
-                    i16x8_extend_low_i8x16(packed0),
-                    i16x8_extend_high_i8x16(packed0),
-                    i16x8_extend_low_i8x16(packed1),
-                    i16x8_extend_high_i8x16(packed1),
-                ];
+    // f32x4 flush: the per-block dot is converted and scaled in vector
+    // registers, so the horizontal reduce happens once per (row, token)
+    // instead of once per block. Widening is fused into the row loop so no
+    // weight staging array has to be materialised per block.
+    unsafe {
+        let full_rows = rows / 8 * 8;
+        let full_tokens = n_tokens / 4 * 4;
+        let mut token_start = 0;
+        while token_start < full_tokens {
+            let mut row_start = 0;
+            while row_start < full_rows {
+                q8_tile::<8, 4>(
+                    weights, blocks, cols, &quantized, &scales, rows, out, row_start, token_start,
+                );
+                row_start += 8;
             }
-            for index in 0..tile {
-                let token = start_token + index;
-                let base = token * cols + block * QK;
-                let x0 = unsafe { v128_load(quantized.as_ptr().add(base).cast()) };
-                let x1 = unsafe { v128_load(quantized.as_ptr().add(base + 8).cast()) };
-                let x2 = unsafe { v128_load(quantized.as_ptr().add(base + 16).cast()) };
-                let x3 = unsafe { v128_load(quantized.as_ptr().add(base + 24).cast()) };
-                for row in 0..row_count {
-                    let mut dot = i32x4_dot_i16x8(weight[row][0], x0);
-                    dot = i32x4_add(dot, i32x4_dot_i16x8(weight[row][1], x1));
-                    dot = i32x4_add(dot, i32x4_dot_i16x8(weight[row][2], x2));
-                    dot = i32x4_add(dot, i32x4_dot_i16x8(weight[row][3], x3));
-                    let sum = i32x4_extract_lane::<0>(dot)
-                        + i32x4_extract_lane::<1>(dot)
-                        + i32x4_extract_lane::<2>(dot)
-                        + i32x4_extract_lane::<3>(dot);
-                    acc[row][index] += weight_scale[row]
-                        * scales[token * blocks + block]
-                        * sum as f32;
-                }
-            }
+            token_start += 4;
         }
-        for row in 0..row_count {
-            for index in 0..tile {
-                let token = start_token + index;
-                out[token * rows + row_start + row] = acc[row][index];
+        // Token tail: one token at a time, still eight rows per weight block.
+        let mut token = full_tokens;
+        while token < n_tokens {
+            let mut row_start = 0;
+            while row_start < full_rows {
+                q8_tile::<8, 1>(
+                    weights, blocks, cols, &quantized, &scales, rows, out, row_start, token,
+                );
+                row_start += 8;
+            }
+            token += 1;
+        }
+        // Row tail (rare: every production matrix has rows % 8 == 0).
+        let mut row_start = full_rows;
+        while row_start < rows {
+            let mut token_start = 0;
+            while token_start < n_tokens {
+                q8_tile::<1, 1>(
+                    weights, blocks, cols, &quantized, &scales, rows, out, row_start, token_start,
+                );
+                token_start += 1;
+            }
+            row_start += 1;
+        }
+    }
+}
+
+/// One `MR x NR` register tile of the Q8 x i16 matmul.
+///
+/// Accumulates in `f32x4` so the four dot lanes are reduced only when the tile
+/// is written back. `MR` rows share one widened weight block and `NR` tokens
+/// reuse it, which is the whole point of the row tile.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn q8_tile<const MR: usize, const NR: usize>(
+    weights: &[u8],
+    blocks: usize,
+    cols: usize,
+    quantized: &[i16],
+    scales: &[f32],
+    rows: usize,
+    out: &mut [f32],
+    row_start: usize,
+    token_start: usize,
+) {
+    use core::arch::wasm32::{
+        f32x4, f32x4_add, f32x4_convert_i32x4, f32x4_extract_lane, f32x4_mul, f32x4_splat,
+        i16x8_extend_high_i8x16, i16x8_extend_low_i8x16, i32x4_add, i32x4_dot_i16x8, v128_load,
+    };
+    let zero = f32x4(0.0, 0.0, 0.0, 0.0);
+    let mut acc = [[zero; NR]; MR];
+    for block in 0..blocks {
+        for r in 0..MR {
+            let base = (row_start + r) * blocks * Q8_0_BLOCK_BYTES + block * Q8_0_BLOCK_BYTES;
+            let bytes = &weights[base..base + Q8_0_BLOCK_BYTES];
+            let weight_scale = f16_to_f32(u16::from_le_bytes([bytes[0], bytes[1]]));
+            let packed0 = v128_load(bytes.as_ptr().add(2).cast());
+            let packed1 = v128_load(bytes.as_ptr().add(18).cast());
+            let w0 = i16x8_extend_low_i8x16(packed0);
+            let w1 = i16x8_extend_high_i8x16(packed0);
+            let w2 = i16x8_extend_low_i8x16(packed1);
+            let w3 = i16x8_extend_high_i8x16(packed1);
+            for t in 0..NR {
+                let token = token_start + t;
+                let act = token * cols + block * QK;
+                let x0 = v128_load(quantized.as_ptr().add(act).cast());
+                let x1 = v128_load(quantized.as_ptr().add(act + 8).cast());
+                let x2 = v128_load(quantized.as_ptr().add(act + 16).cast());
+                let x3 = v128_load(quantized.as_ptr().add(act + 24).cast());
+                let dot = i32x4_add(
+                    i32x4_add(i32x4_dot_i16x8(w0, x0), i32x4_dot_i16x8(w1, x1)),
+                    i32x4_add(i32x4_dot_i16x8(w2, x2), i32x4_dot_i16x8(w3, x3)),
+                );
+                let scale = f32x4_splat(weight_scale * scales[token * blocks + block]);
+                acc[r][t] = f32x4_add(acc[r][t], f32x4_mul(f32x4_convert_i32x4(dot), scale));
             }
         }
     }
+    for r in 0..MR {
+        for t in 0..NR {
+            let lane = acc[r][t];
+            out[(token_start + t) * rows + row_start + r] = f32x4_extract_lane::<0>(lane)
+                + f32x4_extract_lane::<1>(lane)
+                + f32x4_extract_lane::<2>(lane)
+                + f32x4_extract_lane::<3>(lane);
+        }
     }
 }
 
