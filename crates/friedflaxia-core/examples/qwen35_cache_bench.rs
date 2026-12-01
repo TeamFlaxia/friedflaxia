@@ -29,7 +29,8 @@ fn check_real_logits(gguf: &Gguf, bytes: &[u8]) {
         let cached = session
             .denoise_step(&tokens, &positions, block)
             .expect("cached step");
-        let oracle = denoise_step(gguf, bytes, &tokens, &positions, block).expect("uncached step");
+        let oracle =
+            denoise_step(gguf, bytes, &tokens, &positions, block).expect("uncached step");
         let max_diff = cached
             .logits
             .iter()

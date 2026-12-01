@@ -2160,8 +2160,8 @@ impl Ord for HeapEntry {
 #[cfg(test)]
 mod tests {
     use super::{
-        DllmSession, PrefixCache, denoise_step, denoise_topk_with_session_cache_timed,
-        softmax_stats, top_k_indices,
+        DllmSession, PrefixCache, denoise_step, denoise_topk,
+        denoise_topk_with_session_cache_timed, softmax_stats, top_k_indices,
     };
     use crate::gguf::Gguf;
 
@@ -2417,7 +2417,7 @@ mod tests {
         let tokens = [1u32, 2, 3, 4, 0, 1, 2, 3];
         let block = (2, 6);
         let positions = [3usize, 4, 5];
-        let oracle = denoise_step(&gguf, &bytes, &tokens, &positions, block).unwrap();
+        let oracle = denoise_topk(&gguf, &bytes, &tokens, &positions, block, 8).unwrap();
 
         // Same move-in/move-out cache the wasm binding holds across rounds.
         let mut cache: Option<PrefixCache> = None;
