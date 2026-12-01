@@ -26,7 +26,7 @@
 //! a mechanical training-input example, not an evaluation result.
 
 use friedflaxia_core::gguf::{Gguf, ParseOptions};
-use friedflaxia_core::models::dllm::DllmConfig;
+use friedflaxia_core::models::dllm::{DllmConfig, LayerKind};
 use friedflaxia_core::tensor::tensor;
 use friedflaxia_core::train::lora_factory::{
     DEFAULT_ALPHA, DEFAULT_RANK, DEFAULT_SEED, build_seed_adapter, build_zero_adapter, expert_seed,
@@ -49,6 +49,13 @@ fn pinned_config() -> DllmConfig {
         eps: 1e-6,
         rope_freq_base: 1_000_000.0,
         vocab_size: 151_936,
+        layer_kinds: vec![LayerKind::Full; 28],
+        linear_conv_kernel: 0,
+        linear_k_head_dim: 0,
+        linear_v_head_dim: 0,
+        linear_k_heads: 0,
+        linear_v_heads: 0,
+        rotary_dim: 128,
     }
 }
 

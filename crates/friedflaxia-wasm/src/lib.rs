@@ -118,7 +118,7 @@ impl ModelKind {
             "lfm2" => Some(Self::D1Omni),
             "plamo3" => Some(Self::Plamo3),
             "yolov8-nudenet" => Some(Self::NudeNet),
-            "qwen3-dllm" => Some(Self::Dllm),
+            "qwen3-dllm" | "qwen3.5-dllm" => Some(Self::Dllm),
             _ => None,
         }
     }

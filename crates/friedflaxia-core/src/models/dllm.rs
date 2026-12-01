@@ -17,7 +17,9 @@
 use super::ModelError;
 use super::lora::{LoraModel, LoraModule};
 use crate::gguf::{Gguf, ModelConfig};
-use crate::ops::{rms_norm, rms_norm_batch, rope_neox_inplace, silu, softmax_in_place};
+use crate::ops::{
+    rms_norm, rms_norm_batch, rope_neox_partial_inplace, silu, softmax_in_place,
+};
 use crate::tensor::{TensorView, tensor};
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashSet};
@@ -44,6 +46,14 @@ fn now_ms() -> f64 {
 
 /// Architecture string used by Theia's pinned dLLM GGUFs.
 pub const DLLM_ARCHITECTURE: &str = "qwen3-dllm";
+/// Qwen3.5 hybrid dLLM (full attention + causal GatedDeltaNet layers).
+pub const QWEN35_DLLM_ARCHITECTURE: &str = "qwen3.5-dllm";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayerKind {
+    Full,
+    Linear,
+}
 
 #[derive(Debug, Clone)]
 pub struct DllmConfig {
@@ -56,13 +66,24 @@ pub struct DllmConfig {
     pub eps: f32,
     pub rope_freq_base: f32,
     pub vocab_size: usize,
+    pub layer_kinds: Vec<LayerKind>,
+    pub linear_conv_kernel: usize,
+    pub linear_k_head_dim: usize,
+    pub linear_v_head_dim: usize,
+    pub linear_k_heads: usize,
+    pub linear_v_heads: usize,
+    /// Number of rotary lanes per head (head_dim for Qwen3, 64 for Qwen3.5).
+    pub rotary_dim: usize,
 }
 
 impl DllmConfig {
     pub fn from_gguf(gguf: &Gguf) -> Result<Self, ModelError> {
         let config = ModelConfig::from_gguf(gguf)?;
-        if config.architecture() != DLLM_ARCHITECTURE {
-            return Err(ModelError::Invalid("expected qwen3-dllm architecture"));
+        let qwen35 = config.architecture() == QWEN35_DLLM_ARCHITECTURE;
+        if config.architecture() != DLLM_ARCHITECTURE && !qwen35 {
+            return Err(ModelError::Invalid(
+                "expected qwen3-dllm or qwen3.5-dllm architecture",
+            ));
         }
         let n_layer = required_u32(&config, "block_count")? as usize;
         let n_embd = required_u32(&config, "embedding_length")? as usize;
@@ -116,6 +137,51 @@ impl DllmConfig {
             return Err(ModelError::Shape("dllm vocab size".into()));
         }
 
+        let (layer_kinds, linear_conv_kernel, linear_k_head_dim, linear_v_head_dim, linear_k_heads, linear_v_heads, rotary_dim) =
+            if qwen35 {
+                let mut kinds = Vec::with_capacity(n_layer);
+                for layer in 0..n_layer {
+                    let key = format!("blk.{layer}.layer_type");
+                    let kind = match config.string(&key)? {
+                        Some("linear") => LayerKind::Linear,
+                        Some("full") | None => LayerKind::Full,
+                        Some(_other) => {
+                            return Err(ModelError::Invalid("unknown dllm layer_type"));
+                        }
+                    };
+                    kinds.push(kind);
+                }
+                let conv = config.u32("linear.conv_kernel_dim")?.unwrap_or(4) as usize;
+                let k_head_dim = config.u32("linear.key_head_dim")?.unwrap_or(128) as usize;
+                let v_head_dim = config.u32("linear.value_head_dim")?.unwrap_or(128) as usize;
+                let k_heads = config.u32("linear.num_key_heads")?.unwrap_or(16) as usize;
+                let v_heads = config.u32("linear.num_value_heads")?.unwrap_or(16) as usize;
+                let partial = config.u32("rope.partial_rotary_factor")?.unwrap_or(1000) as usize;
+                let rotary = ((head_dim * partial / 1000) + 1) & !1;
+                if conv == 0
+                    || conv > 8
+                    || k_head_dim == 0
+                    || v_head_dim == 0
+                    || k_heads == 0
+                    || v_heads == 0
+                    || rotary == 0
+                    || rotary > head_dim
+                {
+                    return Err(ModelError::Shape("dllm linear attention config".into()));
+                }
+                (
+                    kinds,
+                    conv,
+                    k_head_dim,
+                    v_head_dim,
+                    k_heads,
+                    v_heads,
+                    rotary,
+                )
+            } else {
+                (vec![LayerKind::Full; n_layer], 0, 0, 0, 0, 0, head_dim)
+            };
+
         Ok(Self {
             n_layer,
             n_embd,
@@ -126,7 +192,24 @@ impl DllmConfig {
             eps,
             rope_freq_base,
             vocab_size,
+            layer_kinds,
+            linear_conv_kernel,
+            linear_k_head_dim,
+            linear_v_head_dim,
+            linear_k_heads,
+            linear_v_heads,
+            rotary_dim,
         })
+    }
+
+    pub fn has_linear_layers(&self) -> bool {
+        self.layer_kinds.iter().any(|kind| *kind == LayerKind::Linear)
+    }
+
+    pub fn is_linear(&self, layer: usize) -> bool {
+        self.layer_kinds
+            .get(layer)
+            .is_some_and(|kind| *kind == LayerKind::Linear)
     }
 
     pub fn q_dim(&self) -> usize {
@@ -135,6 +218,22 @@ impl DllmConfig {
 
     pub fn kv_dim(&self) -> usize {
         self.n_head_kv * self.head_dim
+    }
+
+    /// Width of the mixed Q/K/V rows a GDN layer projects and convolves.
+    pub fn linear_qkv_dim(&self) -> usize {
+        self.linear_k_heads * self.linear_k_head_dim * 2
+            + self.linear_v_heads * self.linear_v_head_dim
+    }
+
+    /// Width of the un-normalized gated output (`z`) of a GDN layer.
+    pub fn linear_value_dim(&self) -> usize {
+        self.linear_v_heads * self.linear_v_head_dim
+    }
+
+    /// Floats in one GDN recurrent state: `[v_heads][k_dim][v_dim]`.
+    pub fn linear_state_len(&self) -> usize {
+        self.linear_v_heads * self.linear_k_head_dim * self.linear_v_head_dim
     }
 }
 
@@ -332,9 +431,22 @@ pub struct PrefixCache {
     hidden: Vec<f32>,
     k: Vec<Vec<f32>>,
     v: Vec<Vec<f32>>,
+    /// Per-layer GDN state. Only linear layers are populated; the vectors are
+    /// valid exactly at `tokens.len()` (the committed prefix boundary).
+    linear: Vec<GdnState>,
     /// Address of the adapter used for the committed rows. `None` means a
     /// base-model step. An adapter switch must invalidate the whole cache.
     lora: Option<usize>,
+}
+
+/// Committed causal state of one GatedDeltaNet layer.
+#[derive(Debug, Clone, Default)]
+struct GdnState {
+    /// The last `conv_kernel - 1` pre-conv mixed-QKV rows, oldest first, each
+    /// `linear_qkv_dim` wide. Earlier rows are zero (the conv's `src < 0` case).
+    conv: Vec<f32>,
+    /// Recurrent state, `[v_heads][k_head_dim][v_head_dim]`.
+    state: Vec<f32>,
 }
 
 impl PrefixCache {
@@ -344,6 +456,7 @@ impl PrefixCache {
             hidden: Vec::new(),
             k: vec![Vec::new(); config.n_layer],
             v: vec![Vec::new(); config.n_layer],
+            linear: vec![GdnState::default(); config.n_layer],
             lora,
         }
     }
@@ -473,7 +586,12 @@ impl<'a> DllmSession<'a> {
             &self.cache,
             prefix,
         )?;
-        let logits = projected_logits(self.gguf, self.file, &self.config, &rows.hidden, positions)?;
+        let score_positions: Vec<usize> = if self.config.has_linear_layers() {
+            positions.iter().map(|p| p.saturating_sub(1)).collect()
+        } else {
+            positions.to_vec()
+        };
+        let logits = projected_logits(self.gguf, self.file, &self.config, &rows.hidden, &score_positions)?;
         let confidence = logits
             .chunks_exact(self.config.vocab_size)
             .map(|row| {
@@ -544,14 +662,20 @@ impl<'a> DllmSession<'a> {
             prefix,
         )?;
         let forward_ms = now_ms() - forward_started;
-        let (output, logits_ms, topk_ms) = topk_from_hidden(
+        let score_positions: Vec<usize> = if self.config.has_linear_layers() {
+            positions.iter().map(|p| p.saturating_sub(1)).collect()
+        } else {
+            positions.to_vec()
+        };
+        let (mut output, logits_ms, topk_ms) = topk_from_hidden(
             self.gguf,
             self.file,
             &self.config,
             &rows.hidden,
-            positions,
+            &score_positions,
             top_k,
         )?;
+        output.positions = positions.to_vec();
         self.commit(tokens, block, lora, prefix, &rows);
         Ok((
             output,
@@ -575,12 +699,20 @@ impl<'a> DllmSession<'a> {
         if self.cache.lora != lora_identity(lora) {
             return 0;
         }
-        let mut prefix = self.cache.prefix_len().min(tokens.len());
+        let available = self.cache.prefix_len();
+        let mut prefix = available.min(tokens.len());
         if let Some(changed) = (0..prefix).find(|&index| tokens[index] != self.cache.tokens[index])
         {
             prefix = changed;
         }
-        prefix.min(block.0)
+        prefix = prefix.min(block.0);
+        // A GDN layer only stores its recurrent state at the exact committed
+        // boundary. Any truncation inside the committed prefix (a changed token
+        // or a backwards block) cannot resume from it, so recompute from zero.
+        if self.config.has_linear_layers() && prefix != available {
+            return 0;
+        }
+        prefix
     }
 
     /// Commit the causal rows `[prefix..block.0)` after every fallible step
@@ -603,6 +735,12 @@ impl<'a> DllmSession<'a> {
             .hidden
             .extend_from_slice(&rows.hidden[..new_prefix * width]);
         for layer in 0..self.config.n_layer {
+            if self.config.is_linear(layer) {
+                if let Some(state) = &rows.linear[layer] {
+                    cache.linear[layer] = state.clone();
+                }
+                continue;
+            }
             let mut k = Vec::with_capacity(new_prefix * kv_dim);
             k.extend_from_slice(&self.cache.k[layer][..prefix * kv_dim]);
             k.extend_from_slice(&rows.fresh_k[layer][..added * kv_dim]);
@@ -672,7 +810,12 @@ pub fn denoise_step_with_lora(
     lora: Option<&LoraModel>,
 ) -> Result<DenoiseStepOutput, ModelError> {
     let (config, hidden) = run_backbone(gguf, file, tokens, positions, block, lora)?;
-    let logits = projected_logits(gguf, file, &config, &hidden, positions)?;
+    let score_positions: Vec<usize> = if config.has_linear_layers() {
+        positions.iter().map(|p| p.saturating_sub(1)).collect()
+    } else {
+        positions.to_vec()
+    };
+    let logits = projected_logits(gguf, file, &config, &hidden, &score_positions)?;
     let confidence = logits
         .chunks_exact(config.vocab_size)
         .map(|row| {
@@ -736,9 +879,15 @@ pub fn denoise_topk_with_lora_timed(
     }
     let forward_started = now_ms();
     let (config, hidden) = run_backbone(gguf, file, tokens, positions, block, lora)?;
+    let score_positions: Vec<usize> = if config.has_linear_layers() {
+        positions.iter().map(|p| p.saturating_sub(1)).collect()
+    } else {
+        positions.to_vec()
+    };
     let forward_ms = now_ms() - forward_started;
-    let (output, logits_ms, topk_ms) =
-        topk_from_hidden(gguf, file, &config, &hidden, positions, top_k)?;
+    let (mut output, logits_ms, topk_ms) =
+        topk_from_hidden(gguf, file, &config, &hidden, &score_positions, top_k)?;
+    output.positions = positions.to_vec();
     Ok((
         output,
         DenoiseTimings {
@@ -1046,6 +1195,7 @@ struct Qkv {
     q: Vec<f32>,
     k: Vec<f32>,
     v: Vec<f32>,
+    gate: Option<Vec<f32>>,
 }
 
 /// Output of a cached forward: the full hidden state plus the fresh K/V rows
@@ -1054,6 +1204,8 @@ struct ForwardRows {
     hidden: Vec<f32>,
     fresh_k: Vec<Vec<f32>>,
     fresh_v: Vec<Vec<f32>>,
+    /// GDN state at `block.0` per layer; `None` for full-attention layers.
+    linear: Vec<Option<GdnState>>,
 }
 
 /// Shape-checked tensors for one decoder layer. Both the uncached and the
@@ -1066,6 +1218,7 @@ struct LayerTensors<'a> {
     wk: TensorView<'a>,
     wv: TensorView<'a>,
     wo: TensorView<'a>,
+    q_gate: Option<TensorView<'a>>,
     q_norm: Vec<f32>,
     k_norm: Vec<f32>,
     ffn_norm: Vec<f32>,
@@ -1086,6 +1239,11 @@ fn load_layer_tensors<'a>(
     let wk = tensor(gguf, file, &format!("{name}.attn_k.weight"))?;
     let wv = tensor(gguf, file, &format!("{name}.attn_v.weight"))?;
     let wo = tensor(gguf, file, &format!("{name}.attn_output.weight"))?;
+    let q_gate = if gguf.tensor(&format!("{name}.attn_gate.weight")).is_some() {
+        Some(tensor(gguf, file, &format!("{name}.attn_gate.weight"))?)
+    } else {
+        None
+    };
     let q_norm = tensor(gguf, file, &format!("{name}.attn_q_norm.weight"))?.vec()?;
     let k_norm = tensor(gguf, file, &format!("{name}.attn_k_norm.weight"))?.vec()?;
     let ffn_norm = tensor(gguf, file, &format!("{name}.ffn_norm.weight"))?.vec()?;
@@ -1110,6 +1268,9 @@ fn load_layer_tensors<'a>(
         || wv.cols() != width
         || wo.rows() != width
         || wo.cols() != q_dim
+        || q_gate
+            .as_ref()
+            .is_some_and(|gate| gate.rows() != q_dim || gate.cols() != width)
     {
         return Err(ModelError::Shape(format!("{name} attention shape")));
     }
@@ -1131,6 +1292,7 @@ fn load_layer_tensors<'a>(
         wk,
         wv,
         wo,
+        q_gate,
         q_norm,
         k_norm,
         ffn_norm,
@@ -1138,6 +1300,319 @@ fn load_layer_tensors<'a>(
         ffn_up,
         ffn_down,
     })
+}
+
+/// Shape-checked tensors for one Qwen3.5 linear-attention layer.
+struct LinearLayerTensors<'a> {
+    name: String,
+    attn_norm: Vec<f32>,
+    ffn_norm: Vec<f32>,
+    ffn_gate: TensorView<'a>,
+    ffn_up: TensorView<'a>,
+    ffn_down: TensorView<'a>,
+    /// Row-major `[qkv_channels][conv_kernel]`.
+    conv: Vec<f32>,
+    w_qkv: TensorView<'a>,
+    w_z: TensorView<'a>,
+    w_a: TensorView<'a>,
+    w_b: TensorView<'a>,
+    a_log: Vec<f32>,
+    dt_bias: Vec<f32>,
+    out_norm: Vec<f32>,
+    w_out: TensorView<'a>,
+}
+
+fn load_linear_layer_tensors<'a>(
+    gguf: &'a Gguf,
+    file: &'a [u8],
+    config: &DllmConfig,
+    layer: usize,
+) -> Result<LinearLayerTensors<'a>, ModelError> {
+    let name = format!("blk.{layer}");
+    let la = format!("{name}.linear_attn");
+    let width = config.n_embd;
+    let conv_dim =
+        config.linear_k_heads * config.linear_k_head_dim * 2 + config.linear_v_heads * config.linear_v_head_dim;
+    let value_dim = config.linear_v_heads * config.linear_v_head_dim;
+    let conv = tensor(gguf, file, &format!("{la}.conv1d.weight"))?.vec()?;
+    let w_qkv = tensor(gguf, file, &format!("{la}.in_proj_qkv.weight"))?;
+    let w_z = tensor(gguf, file, &format!("{la}.in_proj_z.weight"))?;
+    let w_a = tensor(gguf, file, &format!("{la}.in_proj_a.weight"))?;
+    let w_b = tensor(gguf, file, &format!("{la}.in_proj_b.weight"))?;
+    let a_log = tensor(gguf, file, &format!("{la}.A_log"))?.vec()?;
+    let dt_bias = tensor(gguf, file, &format!("{la}.dt_bias"))?.vec()?;
+    let out_norm = tensor(gguf, file, &format!("{la}.norm.weight"))?.vec()?;
+    let w_out = tensor(gguf, file, &format!("{la}.out_proj.weight"))?;
+    let attn_norm = tensor(gguf, file, &format!("{name}.attn_norm.weight"))?.vec()?;
+    let ffn_norm = tensor(gguf, file, &format!("{name}.ffn_norm.weight"))?.vec()?;
+    let ffn_gate = tensor(gguf, file, &format!("{name}.ffn_gate.weight"))?;
+    let ffn_up = tensor(gguf, file, &format!("{name}.ffn_up.weight"))?;
+    let ffn_down = tensor(gguf, file, &format!("{name}.ffn_down.weight"))?;
+
+    if attn_norm.len() != width
+        || ffn_norm.len() != width
+        || conv.len() != conv_dim * config.linear_conv_kernel
+        || w_qkv.rows() != conv_dim
+        || w_qkv.cols() != width
+        || w_z.rows() != value_dim
+        || w_z.cols() != width
+        || w_a.rows() != config.linear_v_heads
+        || w_a.cols() != width
+        || w_b.rows() != config.linear_v_heads
+        || w_b.cols() != width
+        || a_log.len() != config.linear_v_heads
+        || dt_bias.len() != config.linear_v_heads
+        || out_norm.len() != config.linear_v_head_dim
+        || w_out.rows() != width
+        || w_out.cols() != value_dim
+        || ffn_gate.rows() != config.n_ff
+        || ffn_gate.cols() != width
+        || ffn_up.rows() != config.n_ff
+        || ffn_up.cols() != width
+        || ffn_down.rows() != width
+        || ffn_down.cols() != config.n_ff
+    {
+        return Err(ModelError::Shape(format!("{name} linear attention shape")));
+    }
+
+    Ok(LinearLayerTensors {
+        name,
+        attn_norm,
+        ffn_norm,
+        ffn_gate,
+        ffn_up,
+        ffn_down,
+        conv,
+        w_qkv,
+        w_z,
+        w_a,
+        w_b,
+        a_log,
+        dt_bias,
+        out_norm,
+        w_out,
+    })
+}
+
+fn l2norm_row(x: &[f32]) -> Vec<f32> {
+    let norm = x.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-6);
+    x.iter().map(|v| v / norm).collect()
+}
+
+fn softplus(x: f32) -> f32 {
+    if x > 20.0 {
+        x
+    } else {
+        (1.0 + x.exp()).ln()
+    }
+}
+
+/// Causal GatedDeltaNet layer (Qwen3.5 zero-shot prototype: rev_gate = 0).
+///
+/// S is `[v_head][k_dim][v_dim]`. Per token:
+///   S *= exp(g)
+///   v_new = v - S^T k
+///   S += beta * k outer v_new
+///   o = S^T q
+/// The full-attention layers provide the bidirectional part under the block mask.
+fn gdn_forward(
+    config: &DllmConfig,
+    layer: &LinearLayerTensors<'_>,
+    normed: &[f32],
+    hidden: &mut [f32],
+    n: usize,
+) -> Result<(), ModelError> {
+    gdn_forward_cached(config, layer, normed, hidden, n, 0, None, None).map(|_| ())
+}
+
+/// One GDN layer over `batch` rows beginning at absolute position `first`.
+///
+/// `init` is the cached state at `first` (or zero state at position 0).
+/// `capture_at` snapshots the conv history and recurrent state *before* that
+/// absolute row so the caller can commit the new causal prefix after all
+/// fallible work succeeds. Rows after `capture_at` are still evaluated (the
+/// active block needs them) but never influence the returned snapshot.
+#[allow(clippy::too_many_arguments)]
+fn gdn_forward_cached(
+    config: &DllmConfig,
+    layer: &LinearLayerTensors<'_>,
+    normed: &[f32],
+    hidden: &mut [f32],
+    batch: usize,
+    first: usize,
+    capture_at: Option<usize>,
+    init: Option<&GdnState>,
+) -> Result<Option<GdnState>, ModelError> {
+    let kdim = config.linear_k_head_dim;
+    let vdim = config.linear_v_head_dim;
+    let k_heads = config.linear_k_heads;
+    let v_heads = config.linear_v_heads;
+    let q_len = k_heads * kdim;
+    let v_len = v_heads * vdim;
+    let qkv_dim = config.linear_qkv_dim();
+    let kernel = config.linear_conv_kernel;
+    let hist_len = kernel - 1;
+
+    if hidden.len() != batch * config.n_embd {
+        return Err(ModelError::Shape(format!("{} hidden length", layer.name)));
+    }
+    let qkv = layer.w_qkv.matmul(normed, batch)?;
+    if qkv.len() != batch * qkv_dim {
+        return Err(ModelError::Shape(format!("{} qkv length", layer.name)));
+    }
+    let beta_raw = layer.w_b.matmul(normed, batch)?;
+    let a_raw = layer.w_a.matmul(normed, batch)?;
+    let z = layer.w_z.matmul(normed, batch)?;
+    if beta_raw.len() != batch * v_heads
+        || a_raw.len() != batch * v_heads
+        || z.len() != batch * v_len
+    {
+        return Err(ModelError::Shape(format!("{} gate length", layer.name)));
+    }
+
+    let mut history = vec![0.0f32; hist_len * qkv_dim];
+    let mut state = vec![0.0f32; config.linear_state_len()];
+    if let Some(init) = init {
+        if init.conv.len() != history.len() || init.state.len() != state.len() {
+            return Err(ModelError::Shape(format!("{} linear cache shape", layer.name)));
+        }
+        history.copy_from_slice(&init.conv);
+        state.copy_from_slice(&init.state);
+    }
+
+    // Causal depthwise conv over q/k/v, then SiLU. `history` holds the
+    // `kernel - 1` rows before `first`; row `t + 1` is appended after use.
+    let mut conved = vec![0.0f32; batch * qkv_dim];
+    let mut captured_conv: Option<Vec<f32>> = None;
+    for t in 0..batch {
+        let absolute = first + t;
+        if capture_at == Some(absolute) {
+            captured_conv = Some(history.clone());
+        }
+        for channel in 0..qkv_dim {
+            let mut sum = 0.0f32;
+            for j in 0..kernel {
+                let src = absolute as isize + j as isize + 1 - kernel as isize;
+                if src < 0 {
+                    continue;
+                }
+                let src = src as usize;
+                let value = if src < first {
+                    history[(src + hist_len - absolute) * qkv_dim + channel]
+                } else {
+                    qkv[(src - first) * qkv_dim + channel]
+                };
+                sum += layer.conv[channel * kernel + j] * value;
+            }
+            conved[t * qkv_dim + channel] = silu(sum);
+        }
+        if hist_len > 0 {
+            history.copy_within(qkv_dim.., 0);
+            history[(hist_len - 1) * qkv_dim..].copy_from_slice(&qkv[t * qkv_dim..(t + 1) * qkv_dim]);
+        }
+    }
+
+    let mut out = vec![0.0f32; batch * v_len];
+    let mut captured: Option<GdnState> = None;
+    for t in 0..batch {
+        let absolute = first + t;
+        if capture_at == Some(absolute) {
+            let conv = captured_conv
+                .clone()
+                .ok_or_else(|| ModelError::Shape(format!("{} linear cache capture", layer.name)))?;
+            captured = Some(GdnState {
+                conv,
+                state: state.clone(),
+            });
+        }
+        let row = &conved[t * qkv_dim..(t + 1) * qkv_dim];
+        for h in 0..v_heads {
+            let kh = if k_heads == v_heads {
+                h
+            } else {
+                h * k_heads / v_heads
+            };
+            let q = l2norm_row(&row[kh * kdim..(kh + 1) * kdim]);
+            let k = l2norm_row(&row[q_len + kh * kdim..q_len + (kh + 1) * kdim]);
+            let v = &row[q_len + q_len + h * vdim..q_len + q_len + (h + 1) * vdim];
+            let beta = 1.0 / (1.0 + (-beta_raw[t * v_heads + h]).exp());
+            let g = -(layer.a_log[h].exp()) * softplus(a_raw[t * v_heads + h] + layer.dt_bias[h]);
+            let decay = g.exp();
+            let base = h * kdim * vdim;
+            for index in 0..kdim * vdim {
+                state[base + index] *= decay;
+            }
+            let mut v_new = vec![0.0f32; vdim];
+            for value in 0..vdim {
+                let mut pred = 0.0f32;
+                for index in 0..kdim {
+                    pred += state[base + index * vdim + value] * k[index];
+                }
+                v_new[value] = v[value] - pred;
+            }
+            for index in 0..kdim {
+                for value in 0..vdim {
+                    state[base + index * vdim + value] += beta * k[index] * v_new[value];
+                }
+            }
+            let scale = 1.0 / (kdim as f32).sqrt();
+            for value in 0..vdim {
+                let mut acc = 0.0f32;
+                for index in 0..kdim {
+                    acc += state[base + index * vdim + value] * q[index] * scale;
+                }
+                out[t * v_len + h * vdim + value] = acc;
+            }
+        }
+    }
+
+    if capture_at.is_some() && captured.is_none() {
+        return Err(ModelError::Shape(format!(
+            "{} linear cache capture out of range",
+            layer.name
+        )));
+    }
+
+    // RMSNormGated (silu) then out_proj with residual.
+    for t in 0..batch {
+        for h in 0..v_heads {
+            let start = t * v_len + h * vdim;
+            let normed_head = rms_norm(&out[start..start + vdim], Some(&layer.out_norm), config.eps);
+            for value in 0..vdim {
+                let gate = silu(z[t * v_len + h * vdim + value]);
+                out[start + value] = normed_head[value] * gate;
+            }
+        }
+    }
+    let projected = layer.w_out.matmul(&out, batch)?;
+    if projected.len() != hidden.len() {
+        return Err(ModelError::Shape(format!("{} linear output", layer.name)));
+    }
+    for (value, add) in hidden.iter_mut().zip(projected) {
+        *value += add;
+    }
+    Ok(captured)
+}
+
+fn apply_linear_ffn(
+    config: &DllmConfig,
+    layer: &LinearLayerTensors<'_>,
+    hidden: &mut [f32],
+    n: usize,
+) -> Result<(), ModelError> {
+    let width = config.n_embd;
+    let ffn_in = rms_norm_batch(hidden, n, width, Some(&layer.ffn_norm), config.eps);
+    let gate = layer.ffn_gate.matmul(&ffn_in, n)?;
+    let up = layer.ffn_up.matmul(&ffn_in, n)?;
+    let mut activated = vec![0.0f32; n * config.n_ff];
+    for (index, (gate, up)) in gate.iter().zip(&up).enumerate() {
+        activated[index] = silu(*gate) * up;
+    }
+    let down = layer.ffn_down.matmul(&activated, n)?;
+    for (value, add) in hidden.iter_mut().zip(down) {
+        *value += add;
+    }
+    Ok(())
 }
 
 /// The block-diffusion mask: queries in `[block.0, block.1)` see the whole
@@ -1169,6 +1644,10 @@ fn project_qkv(
     let mut q = layer.wq.matmul(normed, batch)?;
     let mut k = layer.wk.matmul(normed, batch)?;
     let mut v = layer.wv.matmul(normed, batch)?;
+    let gate = match &layer.q_gate {
+        Some(wg) => Some(wg.matmul(normed, batch)?),
+        None => None,
+    };
     if let Some(lora) = lora {
         lora.apply(layer.index, LoraModule::AttnQ, normed, batch, &mut q)?;
         lora.apply(layer.index, LoraModule::AttnK, normed, batch, &mut k)?;
@@ -1180,7 +1659,7 @@ fn project_qkv(
             layer.name
         )));
     }
-    Ok(Qkv { q, k, v })
+    Ok(Qkv { q, k, v, gate })
 }
 
 fn normalize_and_rope_qk(
@@ -1205,10 +1684,11 @@ fn normalize_and_rope_qk(
             );
             q_row[start..start + config.head_dim].copy_from_slice(&value);
         }
-        rope_neox_inplace(
+        rope_neox_partial_inplace(
             q_row,
             config.n_head,
             config.head_dim,
+            config.rotary_dim,
             position,
             config.rope_freq_base,
         );
@@ -1223,10 +1703,11 @@ fn normalize_and_rope_qk(
             );
             k_row[start..start + config.head_dim].copy_from_slice(&value);
         }
-        rope_neox_inplace(
+        rope_neox_partial_inplace(
             k_row,
             config.n_head_kv,
             config.head_dim,
+            config.rotary_dim,
             position,
             config.rope_freq_base,
         );
@@ -1301,10 +1782,22 @@ fn apply_attention_output(
     layer: &LayerTensors<'_>,
     config: &DllmConfig,
     concat: &[f32],
+    gate: Option<&[f32]>,
     batch: usize,
     hidden: &mut [f32],
     lora: Option<&LoraModel>,
 ) -> Result<(), ModelError> {
+    let owned;
+    let concat = if let Some(gate) = gate {
+        let mut gated = concat.to_vec();
+        for (value, gate) in gated.iter_mut().zip(gate) {
+            *value *= 1.0 / (1.0 + (-*gate).exp());
+        }
+        owned = gated;
+        &owned[..]
+    } else {
+        concat
+    };
     let mut projected = layer.wo.matmul(concat, batch)?;
     if let Some(lora) = lora {
         lora.apply(
@@ -1387,7 +1880,22 @@ fn forward_hidden(
         return Err(ModelError::Shape("token_embd columns".into()));
     }
     let mut hidden = Vec::with_capacity(n * width);
+    let mask_id = gguf
+        .metadata("qwen3.5-dllm.mask_token_id")
+        .and_then(crate::gguf::Value::as_u32)
+        .map(|id| id as usize);
+    let mask_embedding = if mask_id.is_some() && gguf.tensor("mask_embd.weight").is_some() {
+        Some(tensor(gguf, file, "mask_embd.weight")?.vec()?)
+    } else {
+        None
+    };
     for token in tokens {
+        if Some(*token as usize) == mask_id {
+            if let Some(mask) = &mask_embedding {
+                hidden.extend_from_slice(mask);
+                continue;
+            }
+        }
         hidden.extend_from_slice(&token_embd.row_vec(*token as usize)?);
     }
     let mut concat = vec![0.0f32; n * q_dim];
@@ -1395,9 +1903,16 @@ fn forward_hidden(
     let mut scores: Vec<f32> = Vec::new();
 
     for layer in 0..config.n_layer {
+        if config.is_linear(layer) {
+            let tensors = load_linear_layer_tensors(gguf, file, config, layer)?;
+            let normed = rms_norm_batch(&hidden, n, width, Some(&tensors.attn_norm), config.eps);
+            gdn_forward(config, &tensors, &normed, &mut hidden, n)?;
+            apply_linear_ffn(config, &tensors, &mut hidden, n)?;
+            continue;
+        }
         let tensors = load_layer_tensors(gguf, file, config, layer)?;
         let normed = rms_norm_batch(&hidden, n, width, Some(&tensors.attn_norm), config.eps);
-        let Qkv { mut q, mut k, v } = project_qkv(&tensors, config, &normed, n, lora)?;
+        let Qkv { mut q, mut k, v, gate } = project_qkv(&tensors, config, &normed, n, lora)?;
         normalize_and_rope_qk(config, &tensors, &mut q, &mut k, 0, n);
         attention_round(
             config,
@@ -1413,7 +1928,7 @@ fn forward_hidden(
             &mut concat,
             &mut scores,
         );
-        apply_attention_output(&tensors, config, &concat, n, &mut hidden, lora)?;
+        apply_attention_output(&tensors, config, &concat, gate.as_deref(), n, &mut hidden, lora)?;
         apply_ffn(&tensors, config, &mut hidden, n, &mut activated, lora)?;
     }
 
@@ -1461,8 +1976,35 @@ fn forward_hidden_cached(
     let mut scores: Vec<f32> = Vec::new();
     let mut fresh_k = vec![vec![0.0f32; rows * kv_dim]; config.n_layer];
     let mut fresh_v = vec![vec![0.0f32; rows * kv_dim]; config.n_layer];
+    let mut linear = vec![None; config.n_layer];
 
     for layer in 0..config.n_layer {
+        if config.is_linear(layer) {
+            let tensors = load_linear_layer_tensors(gguf, file, config, layer)?;
+            let normed = rms_norm_batch(
+                &hidden[prefix * width..],
+                batch,
+                width,
+                Some(&tensors.attn_norm),
+                config.eps,
+            );
+            // Zero state from position 0; otherwise resume exactly at the
+            // committed boundary. `effective_prefix_len` guarantees `prefix`
+            // is either 0 or the cache's stored boundary.
+            let init = (prefix > 0).then(|| &cache.linear[layer]);
+            linear[layer] = gdn_forward_cached(
+                config,
+                &tensors,
+                &normed,
+                &mut hidden[prefix * width..],
+                batch,
+                prefix,
+                Some(block.0),
+                init,
+            )?;
+            apply_linear_ffn(config, &tensors, &mut hidden[prefix * width..], batch)?;
+            continue;
+        }
         let tensors = load_layer_tensors(gguf, file, config, layer)?;
         let normed = rms_norm_batch(
             &hidden[prefix * width..],
@@ -1471,7 +2013,7 @@ fn forward_hidden_cached(
             Some(&tensors.attn_norm),
             config.eps,
         );
-        let Qkv { mut q, mut k, v } = project_qkv(&tensors, config, &normed, batch, lora)?;
+        let Qkv { mut q, mut k, v, gate } = project_qkv(&tensors, config, &normed, batch, lora)?;
         normalize_and_rope_qk(config, &tensors, &mut q, &mut k, prefix, rows);
         fresh_k[layer].copy_from_slice(&k[..rows * kv_dim]);
         fresh_v[layer].copy_from_slice(&v[..rows * kv_dim]);
@@ -1493,6 +2035,7 @@ fn forward_hidden_cached(
             &tensors,
             config,
             &concat,
+            gate.as_deref(),
             batch,
             &mut hidden[prefix * width..],
             lora,
@@ -1512,6 +2055,7 @@ fn forward_hidden_cached(
         hidden,
         fresh_k,
         fresh_v,
+        linear,
     })
 }
 
@@ -1609,7 +2153,253 @@ impl Ord for HeapEntry {
 
 #[cfg(test)]
 mod tests {
-    use super::{softmax_stats, top_k_indices};
+    use super::{DllmSession, denoise_step, softmax_stats, top_k_indices};
+    use crate::gguf::Gguf;
+
+    const ALIGNMENT: usize = 32;
+    const GGUF_VERSION: u32 = 3;
+    const F32_TYPE: u32 = 0;
+
+    fn put_string(out: &mut Vec<u8>, value: &str) {
+        out.extend_from_slice(&(value.len() as u64).to_le_bytes());
+        out.extend_from_slice(value.as_bytes());
+    }
+
+    fn put_kv_u32(out: &mut Vec<u8>, key: &str, value: u32) {
+        put_string(out, key);
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_kv_f32(out: &mut Vec<u8>, key: &str, value: f32) {
+        put_string(out, key);
+        out.extend_from_slice(&6u32.to_le_bytes());
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_kv_string(out: &mut Vec<u8>, key: &str, value: &str) {
+        put_string(out, key);
+        out.extend_from_slice(&8u32.to_le_bytes());
+        put_string(out, value);
+    }
+
+    fn align_up(value: usize, alignment: usize) -> usize {
+        value.div_ceil(alignment) * alignment
+    }
+
+    fn pseudo_weights(count: usize, seed: u64) -> Vec<f32> {
+        let mut state = seed | 1;
+        (0..count)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let unit = ((state >> 33) as f32) / ((1u64 << 31) as f32);
+                (unit - 0.5) * 0.4
+            })
+            .collect()
+    }
+
+    struct TensorSpec {
+        name: String,
+        dims: Vec<u64>,
+        values: Vec<f32>,
+    }
+
+    fn matrix(name: &str, cols: usize, rows: usize, seed: u64) -> TensorSpec {
+        TensorSpec {
+            name: name.to_string(),
+            dims: vec![cols as u64, rows as u64],
+            values: pseudo_weights(cols * rows, seed),
+        }
+    }
+
+    fn vector(name: &str, len: usize, seed: u64) -> TensorSpec {
+        TensorSpec {
+            name: name.to_string(),
+            dims: vec![len as u64],
+            values: pseudo_weights(len, seed),
+        }
+    }
+
+    fn write_gguf(specs: Vec<TensorSpec>, metadata: Vec<u8>, metadata_count: u64) -> Vec<u8> {
+        let mut offsets = Vec::with_capacity(specs.len());
+        let mut cursor = 0usize;
+        for spec in &specs {
+            offsets.push(cursor);
+            cursor = align_up(cursor + spec.values.len() * 4, ALIGNMENT);
+        }
+
+        let mut out = Vec::new();
+        out.extend_from_slice(b"GGUF");
+        out.extend_from_slice(&GGUF_VERSION.to_le_bytes());
+        out.extend_from_slice(&(specs.len() as u64).to_le_bytes());
+        out.extend_from_slice(&metadata_count.to_le_bytes());
+        out.extend_from_slice(&metadata);
+
+        for (spec, offset) in specs.iter().zip(&offsets) {
+            put_string(&mut out, &spec.name);
+            out.extend_from_slice(&(spec.dims.len() as u32).to_le_bytes());
+            for dim in &spec.dims {
+                out.extend_from_slice(&dim.to_le_bytes());
+            }
+            out.extend_from_slice(&F32_TYPE.to_le_bytes());
+            out.extend_from_slice(&(*offset as u64).to_le_bytes());
+        }
+
+        let data_start = align_up(out.len(), ALIGNMENT);
+        out.resize(data_start, 0);
+        for (spec, offset) in specs.iter().zip(&offsets) {
+            out.resize(data_start + offset, 0);
+            for value in &spec.values {
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    /// Three layers alternating `linear, full, linear` so every statistical
+    /// path of the hybrid backbone is exercised by the differential test.
+    fn build_hybrid_model() -> Vec<u8> {
+        const WIDTH: usize = 8;
+        const FF: usize = 16;
+        const HEAD_DIM: usize = 4;
+        const Q_DIM: usize = 8;
+        const KV_DIM: usize = 4;
+        const VOCAB: usize = 5;
+        const KERNEL: usize = 3;
+        const K_HEAD_DIM: usize = 2;
+        const V_HEAD_DIM: usize = 2;
+        const K_HEADS: usize = 2;
+        const V_HEADS: usize = 2;
+        const QKV_DIM: usize = K_HEADS * K_HEAD_DIM * 2 + V_HEADS * V_HEAD_DIM;
+        const VALUE_DIM: usize = V_HEADS * V_HEAD_DIM;
+
+        let mut metadata = Vec::new();
+        put_kv_u32(&mut metadata, "general.alignment", ALIGNMENT as u32);
+        put_kv_string(&mut metadata, "general.architecture", "qwen3.5-dllm");
+        put_kv_u32(&mut metadata, "qwen3.5-dllm.block_count", 3);
+        put_kv_u32(&mut metadata, "qwen3.5-dllm.embedding_length", WIDTH as u32);
+        put_kv_u32(&mut metadata, "qwen3.5-dllm.feed_forward_length", FF as u32);
+        put_kv_u32(&mut metadata, "qwen3.5-dllm.attention.head_count", 2);
+        put_kv_u32(&mut metadata, "qwen3.5-dllm.attention.head_count_kv", 1);
+        put_kv_u32(&mut metadata, "qwen3.5-dllm.attention.key_length", HEAD_DIM as u32);
+        put_kv_f32(&mut metadata, "qwen3.5-dllm.attention.layer_norm_rms_epsilon", 1e-6);
+        put_kv_f32(&mut metadata, "qwen3.5-dllm.rope.freq_base", 10_000.0);
+        put_kv_u32(&mut metadata, "qwen3.5-dllm.rope.partial_rotary_factor", 1000);
+        put_kv_u32(&mut metadata, "qwen3.5-dllm.linear.conv_kernel_dim", KERNEL as u32);
+        put_kv_u32(&mut metadata, "qwen3.5-dllm.linear.key_head_dim", K_HEAD_DIM as u32);
+        put_kv_u32(&mut metadata, "qwen3.5-dllm.linear.value_head_dim", V_HEAD_DIM as u32);
+        put_kv_u32(&mut metadata, "qwen3.5-dllm.linear.num_key_heads", K_HEADS as u32);
+        put_kv_u32(&mut metadata, "qwen3.5-dllm.linear.num_value_heads", V_HEADS as u32);
+        put_kv_string(&mut metadata, "qwen3.5-dllm.blk.0.layer_type", "linear");
+        put_kv_string(&mut metadata, "qwen3.5-dllm.blk.1.layer_type", "full");
+        put_kv_string(&mut metadata, "qwen3.5-dllm.blk.2.layer_type", "linear");
+        let metadata_count = 19u64;
+
+        let mut specs = vec![
+            matrix("token_embd.weight", WIDTH, VOCAB, 1),
+            vector("output_norm.weight", WIDTH, 2),
+            matrix("output.weight", WIDTH, VOCAB, 900),
+        ];
+        for layer in 0..3usize {
+            let p = format!("blk.{layer}");
+            let seed = 100 * (layer as u64 + 1);
+            if layer == 1 {
+                specs.push(vector(&format!("{p}.attn_norm.weight"), WIDTH, seed));
+                specs.push(matrix(&format!("{p}.attn_q.weight"), WIDTH, Q_DIM, seed + 1));
+                specs.push(matrix(&format!("{p}.attn_k.weight"), WIDTH, KV_DIM, seed + 2));
+                specs.push(matrix(&format!("{p}.attn_v.weight"), WIDTH, KV_DIM, seed + 3));
+                specs.push(matrix(&format!("{p}.attn_output.weight"), Q_DIM, WIDTH, seed + 4));
+                specs.push(vector(&format!("{p}.attn_q_norm.weight"), HEAD_DIM, seed + 5));
+                specs.push(vector(&format!("{p}.attn_k_norm.weight"), HEAD_DIM, seed + 6));
+                specs.push(vector(&format!("{p}.ffn_norm.weight"), WIDTH, seed + 7));
+                specs.push(matrix(&format!("{p}.ffn_gate.weight"), WIDTH, FF, seed + 8));
+                specs.push(matrix(&format!("{p}.ffn_up.weight"), WIDTH, FF, seed + 9));
+                specs.push(matrix(&format!("{p}.ffn_down.weight"), FF, WIDTH, seed + 10));
+            } else {
+                let la = format!("{p}.linear_attn");
+                specs.push(vector(&format!("{p}.attn_norm.weight"), WIDTH, seed));
+                specs.push(TensorSpec {
+                    name: format!("{la}.conv1d.weight"),
+                    dims: vec![QKV_DIM as u64, KERNEL as u64],
+                    values: pseudo_weights(QKV_DIM * KERNEL, seed + 1),
+                });
+                specs.push(matrix(&format!("{la}.in_proj_qkv.weight"), WIDTH, QKV_DIM, seed + 2));
+                specs.push(matrix(&format!("{la}.in_proj_z.weight"), WIDTH, VALUE_DIM, seed + 3));
+                specs.push(matrix(&format!("{la}.in_proj_a.weight"), WIDTH, V_HEADS, seed + 4));
+                specs.push(matrix(&format!("{la}.in_proj_b.weight"), WIDTH, V_HEADS, seed + 5));
+                specs.push(vector(&format!("{la}.A_log"), V_HEADS, seed + 6));
+                specs.push(vector(&format!("{la}.dt_bias"), V_HEADS, seed + 7));
+                specs.push(vector(&format!("{la}.norm.weight"), V_HEAD_DIM, seed + 8));
+                specs.push(matrix(&format!("{la}.out_proj.weight"), VALUE_DIM, WIDTH, seed + 9));
+                specs.push(vector(&format!("{p}.ffn_norm.weight"), WIDTH, seed + 10));
+                specs.push(matrix(&format!("{p}.ffn_gate.weight"), WIDTH, FF, seed + 11));
+                specs.push(matrix(&format!("{p}.ffn_up.weight"), WIDTH, FF, seed + 12));
+                specs.push(matrix(&format!("{p}.ffn_down.weight"), FF, WIDTH, seed + 13));
+            }
+        }
+        write_gguf(specs, metadata, metadata_count)
+    }
+
+    fn assert_close(actual: &[f32], expected: &[f32]) {
+        assert_eq!(actual.len(), expected.len());
+        let max_diff = actual
+            .iter()
+            .zip(expected)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff <= 2e-5,
+            "cached/uncached mismatch: max |diff| = {max_diff:e}"
+        );
+    }
+
+    #[test]
+    fn gdn_prefix_cache_matches_uncached() {
+        let bytes = build_hybrid_model();
+        let gguf = Gguf::parse(&bytes).expect("parse hybrid GGUF");
+        let tokens = [1u32, 2, 3, 4, 0, 1, 2, 3];
+        let mut session = DllmSession::new(&gguf, &bytes).expect("session");
+
+        // Cold step: prefix 0, commits the state at block.0.
+        let block = (2, 6);
+        let positions = [3usize, 4, 5];
+        let cached = session.denoise_step(&tokens, &positions, block).unwrap();
+        let oracle = denoise_step(&gguf, &bytes, &tokens, &positions, block).unwrap();
+        assert_close(&cached.logits, &oracle.logits);
+        assert_close(&cached.confidence, &oracle.confidence);
+        assert_eq!(session.prefix_len(), 2);
+
+        // Warm step on the same canvas: GDN resumes from the committed state.
+        let cached = session.denoise_step(&tokens, &positions, block).unwrap();
+        let oracle = denoise_step(&gguf, &bytes, &tokens, &positions, block).unwrap();
+        assert_close(&cached.logits, &oracle.logits);
+
+        // Advancing block: rows [2, 4) advance the GDN state and are committed.
+        let block = (4, 8);
+        let positions = [5usize, 6, 7];
+        let cached = session.denoise_step(&tokens, &positions, block).unwrap();
+        let oracle = denoise_step(&gguf, &bytes, &tokens, &positions, block).unwrap();
+        assert_close(&cached.logits, &oracle.logits);
+
+        // A changed committed token cannot resume the recurrent state: the
+        // session recomputes from zero and still matches the oracle.
+        let mut changed = tokens;
+        changed[0] = 4;
+        let cached = session
+            .denoise_step(&changed, &positions, block)
+            .unwrap();
+        let oracle = denoise_step(&gguf, &bytes, &changed, &positions, block).unwrap();
+        assert_close(&cached.logits, &oracle.logits);
+
+        // A backwards block is the same fallback.
+        let block = (2, 6);
+        let positions = [3usize, 4, 5];
+        let cached = session.denoise_step(&tokens, &positions, block).unwrap();
+        let oracle = denoise_step(&gguf, &bytes, &tokens, &positions, block).unwrap();
+        assert_close(&cached.logits, &oracle.logits);
+    }
 
     #[test]
     fn top_k_orders_by_score_then_index() {

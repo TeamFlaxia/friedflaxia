@@ -139,6 +139,45 @@ pub fn rope_neox_inplace(
     }
 }
 
+/// NeoX RoPE restricted to the first `rotary_dim` lanes of each head.
+///
+/// Qwen3.5 sets `partial_rotary_factor=0.25` (64 of 256 lanes). The remaining
+/// lanes are passed through unchanged.
+pub fn rope_neox_partial_inplace(
+    x: &mut [f32],
+    n_heads: usize,
+    head_dim: usize,
+    rotary_dim: usize,
+    pos: usize,
+    freq_base: f32,
+) {
+    if n_heads == 0 || head_dim < 2 || rotary_dim < 2 {
+        return;
+    }
+    let rotary_dim = rotary_dim.min(head_dim) & !1;
+    if rotary_dim == head_dim {
+        rope_neox_inplace(x, n_heads, head_dim, pos, freq_base);
+        return;
+    }
+    let half = rotary_dim / 2;
+    let mut cos = vec![0.0f32; half];
+    let mut sin = vec![0.0f32; half];
+    for (index, (cos, sin)) in cos.iter_mut().zip(sin.iter_mut()).enumerate() {
+        let theta = pos as f32 * freq_base.powf(-2.0 * index as f32 / rotary_dim as f32);
+        *cos = theta.cos();
+        *sin = theta.sin();
+    }
+    for head in 0..n_heads {
+        let base = head * head_dim;
+        for index in 0..half {
+            let x0 = x[base + index];
+            let x1 = x[base + half + index];
+            x[base + index] = x0 * cos[index] - x1 * sin[index];
+            x[base + half + index] = x1 * cos[index] + x0 * sin[index];
+        }
+    }
+}
+
 /// NeoX RoPE with the YaRN interpolation used by PLaMO 3.
 #[allow(clippy::too_many_arguments)]
 pub fn rope_neox_yarn_inplace(

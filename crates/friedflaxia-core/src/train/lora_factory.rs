@@ -139,6 +139,13 @@ mod tests {
             eps: 1e-6,
             rope_freq_base: 10_000.0,
             vocab_size: 5,
+            layer_kinds: vec![crate::models::dllm::LayerKind::Full],
+            linear_conv_kernel: 0,
+            linear_k_head_dim: 0,
+            linear_v_head_dim: 0,
+            linear_k_heads: 0,
+            linear_v_heads: 0,
+            rotary_dim: 4,
         }
     }
 
