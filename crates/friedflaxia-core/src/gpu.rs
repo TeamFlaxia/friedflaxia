@@ -82,6 +82,71 @@ pub async fn matmul(
     }
 }
 
+/// Try the GPU for several Q8 matmuls that share one activation matrix.
+///
+/// Independent projections of the same input (qkv/z/a/b, gate/up) are issued in
+/// one submit with a single readback, which removes one full round trip per
+/// extra tensor. Returns `None` when the group cannot run on the GPU, in which
+/// case the caller falls back per tensor.
+pub async fn matmul_group(
+    tensors: &[TensorView<'_>],
+    input: &[f32],
+    n_tokens: usize,
+) -> Option<Vec<Vec<f32>>> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        if !imp::is_available() || tensors.len() < 2 || n_tokens == 0 {
+            return None;
+        }
+        let cols = tensors[0].cols();
+        if input.len() != n_tokens * cols {
+            return None;
+        }
+        let mut descriptors: Vec<(String, usize, usize, usize, usize, usize)> = Vec::new();
+        let mut outs: Vec<Vec<f32>> = Vec::new();
+        for tensor in tensors {
+            if !matches!(tensor.info.tensor_type, crate::gguf::TensorType::Q8_0) {
+                return None;
+            }
+            if tensor.cols() != cols {
+                return None;
+            }
+            let rows = tensor.rows();
+            if rows == 0 {
+                return None;
+            }
+            outs.push(vec![0.0f32; n_tokens * rows]);
+            descriptors.push((
+                tensor.info.name.clone(),
+                tensor.bytes.as_ptr() as usize,
+                tensor.bytes.len(),
+                rows,
+                cols,
+                0,
+            ));
+        }
+        for (index, out) in outs.iter_mut().enumerate() {
+            descriptors[index].5 = out.as_mut_ptr() as usize;
+        }
+        let handled = imp::matmul_group(
+            &descriptors,
+            input.as_ptr() as usize,
+            input.len(),
+            n_tokens,
+        )
+        .await;
+        if handled {
+            return Some(outs);
+        }
+        None
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (tensors, input, n_tokens);
+        None
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 mod imp {
     use core::cell::RefCell;
@@ -100,6 +165,51 @@ mod imp {
 
     pub fn set_backend(backend: Option<Object>) {
         BACKEND.with(|slot| *slot.borrow_mut() = backend);
+    }
+
+    pub async fn matmul_group(
+        items: &[(String, usize, usize, usize, usize, usize)],
+        acts: usize,
+        act_len: usize,
+        tokens: usize,
+    ) -> bool {
+        let Some((backend, func)) = BACKEND.with(|slot| {
+            let backend = slot.borrow().clone()?;
+            let func = Reflect::get(&backend, &JsValue::from_str("matmulGroup"))
+                .ok()?
+                .dyn_into::<Function>()
+                .ok()?;
+            Some((backend, func))
+        }) else {
+            return false;
+        };
+        let array = Array::new();
+        for (key, weights, weight_bytes, rows, cols, out) in items {
+            let item = Array::new();
+            item.push(&JsValue::from_str(key));
+            item.push(&JsValue::from_f64(*weights as f64));
+            item.push(&JsValue::from_f64(*weight_bytes as f64));
+            item.push(&JsValue::from_f64(*rows as f64));
+            item.push(&JsValue::from_f64(*cols as f64));
+            item.push(&JsValue::from_f64(*out as f64));
+            array.push(&item);
+        }
+        let args = Array::new();
+        args.push(&array);
+        args.push(&JsValue::from_f64(acts as f64));
+        args.push(&JsValue::from_f64(act_len as f64));
+        args.push(&JsValue::from_f64(tokens as f64));
+        let Ok(result) = func.apply(&backend, &args) else {
+            return false;
+        };
+        let direct = result.as_bool().unwrap_or(false);
+        let Ok(promise) = result.dyn_into::<Promise>() else {
+            return direct;
+        };
+        match JsFuture::from(promise).await {
+            Ok(value) => value.as_bool().unwrap_or(false),
+            Err(_) => false,
+        }
     }
 
     pub async fn matmul(

@@ -69,6 +69,23 @@ async fn matmul(
     tensor.matmul(input, n_tokens).map_err(ModelError::from)
 }
 
+/// Several projections of one activation matrix in a single GPU round trip,
+/// falling back to the per-tensor kernel when the backend declines.
+async fn matmul_group(
+    tensors: &[TensorView<'_>],
+    input: &[f32],
+    n_tokens: usize,
+) -> Result<Vec<Vec<f32>>, ModelError> {
+    if let Some(outs) = crate::gpu::matmul_group(tensors, input, n_tokens).await {
+        return Ok(outs);
+    }
+    let mut outs = Vec::with_capacity(tensors.len());
+    for tensor in tensors {
+        outs.push(matmul(*tensor, input, n_tokens).await?);
+    }
+    Ok(outs)
+}
+
 /// Architecture string used by Theia's pinned dLLM GGUFs.
 pub const DLLM_ARCHITECTURE: &str = "qwen3-dllm";
 /// Qwen3.5 hybrid dLLM (full attention + causal GatedDeltaNet layers).
@@ -1813,13 +1830,20 @@ async fn gdn_forward_cached(
     if hidden.len() != batch * config.n_embd {
         return Err(ModelError::Shape(format!("{} hidden length", layer.name)));
     }
-    let qkv = matmul(layer.w_qkv, normed, batch).await?;
+    let mut grouped = matmul_group(
+        &[layer.w_qkv, layer.w_z, layer.w_a, layer.w_b],
+        normed,
+        batch,
+    )
+    .await?
+    .into_iter();
+    let qkv = grouped.next().expect("qkv");
+    let z = grouped.next().expect("z");
+    let a_raw = grouped.next().expect("a");
+    let beta_raw = grouped.next().expect("b");
     if qkv.len() != batch * qkv_dim {
         return Err(ModelError::Shape(format!("{} qkv length", layer.name)));
     }
-    let beta_raw = matmul(layer.w_b, normed, batch).await?;
-    let a_raw = matmul(layer.w_a, normed, batch).await?;
-    let z = matmul(layer.w_z, normed, batch).await?;
     if beta_raw.len() != batch * v_heads
         || a_raw.len() != batch * v_heads
         || z.len() != batch * v_len
@@ -1976,8 +2000,11 @@ async fn apply_linear_ffn(
 ) -> Result<(), ModelError> {
     let width = config.n_embd;
     let ffn_in = rms_norm_batch(hidden, n, width, Some(&layer.ffn_norm), config.eps);
-    let gate = matmul(layer.ffn_gate, &ffn_in, n).await?;
-    let up = matmul(layer.ffn_up, &ffn_in, n).await?;
+    let mut grouped = matmul_group(&[layer.ffn_gate, layer.ffn_up], &ffn_in, n)
+        .await?
+        .into_iter();
+    let gate = grouped.next().expect("gate");
+    let up = grouped.next().expect("up");
     let mut activated = gate;
     simd::silu_mul_in_place(&mut activated, &up);
     let down = matmul(layer.ffn_down, &activated, n).await?;
@@ -2204,8 +2231,11 @@ async fn apply_ffn(
 ) -> Result<(), ModelError> {
     let width = config.n_embd;
     let ffn_in = rms_norm_batch(hidden, batch, width, Some(&layer.ffn_norm), config.eps);
-    let mut gate = matmul(layer.ffn_gate, &ffn_in, batch).await?;
-    let mut up = matmul(layer.ffn_up, &ffn_in, batch).await?;
+    let mut grouped = matmul_group(&[layer.ffn_gate, layer.ffn_up], &ffn_in, batch)
+        .await?
+        .into_iter();
+    let mut gate = grouped.next().expect("gate");
+    let mut up = grouped.next().expect("up");
     if let Some(lora) = lora {
         lora.apply(layer.index, LoraModule::FfnGate, &ffn_in, batch, &mut gate)?;
         lora.apply(layer.index, LoraModule::FfnUp, &ffn_in, batch, &mut up)?;
