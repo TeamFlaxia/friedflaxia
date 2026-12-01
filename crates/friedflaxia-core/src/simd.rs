@@ -23,6 +23,62 @@ pub fn is_enabled() -> bool {
     SIMD_ENABLED.load(Ordering::Relaxed)
 }
 
+
+/// Multiply every element in place.
+pub fn scale_in_place(values: &mut [f32], scale: f32) {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        if is_enabled() && values.len() >= 8 {
+            use core::arch::wasm32::{f32x4_mul, f32x4_splat, v128_load, v128_store};
+            let factor = f32x4_splat(scale);
+            let mut chunks = values.chunks_exact_mut(4);
+            for chunk in &mut chunks {
+                unsafe {
+                    let v = v128_load(chunk.as_ptr().cast());
+                    v128_store(chunk.as_mut_ptr().cast(), f32x4_mul(v, factor));
+                }
+            }
+            for value in chunks.into_remainder() {
+                *value *= scale;
+            }
+            return;
+        }
+    }
+    for value in values {
+        *value *= scale;
+    }
+}
+
+/// `dst[i] += src[i] * scale`; lengths must match.
+pub fn add_scaled(dst: &mut [f32], src: &[f32], scale: f32) {
+    assert_eq!(dst.len(), src.len());
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        if is_enabled() && dst.len() >= 8 {
+            use core::arch::wasm32::{f32x4_add, f32x4_mul, f32x4_splat, v128_load, v128_store};
+            let factor = f32x4_splat(scale);
+            let mut dst_chunks = dst.chunks_exact_mut(4);
+            let mut src_chunks = src.chunks_exact(4);
+            for (dst, src) in (&mut dst_chunks).zip(&mut src_chunks) {
+                unsafe {
+                    let d = v128_load(dst.as_ptr().cast());
+                    let s = v128_load(src.as_ptr().cast());
+                    v128_store(dst.as_mut_ptr().cast(), f32x4_add(d, f32x4_mul(s, factor)));
+                }
+            }
+            let tail = dst_chunks.into_remainder();
+            let src_tail = src_chunks.remainder();
+            for (dst, src) in tail.iter_mut().zip(src_tail) {
+                *dst += *src * scale;
+            }
+            return;
+        }
+    }
+    for (dst, src) in dst.iter_mut().zip(src) {
+        *dst += *src * scale;
+    }
+}
+
 /// Dot product of two equal-length slices.
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     // These are safe public APIs, so the equal-length precondition must hold in

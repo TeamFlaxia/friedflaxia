@@ -17,6 +17,7 @@
 use super::ModelError;
 use super::lora::{LoraModel, LoraModule};
 use crate::gguf::{Gguf, ModelConfig};
+use crate::simd;
 use crate::ops::{
     rms_norm, rms_norm_batch, rope_neox_partial_inplace, silu, softmax_in_place,
 };
@@ -1396,9 +1397,11 @@ fn load_linear_layer_tensors<'a>(
     })
 }
 
-fn l2norm_row(x: &[f32]) -> Vec<f32> {
+fn l2norm_into(x: &[f32], out: &mut [f32]) {
     let norm = x.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-6);
-    x.iter().map(|v| v / norm).collect()
+    for (out, value) in out.iter_mut().zip(x) {
+        *out = value / norm;
+    }
 }
 
 fn softplus(x: f32) -> f32 {
@@ -1516,6 +1519,11 @@ fn gdn_forward_cached(
     }
 
     let mut out = vec![0.0f32; batch * v_len];
+    let mut q_norm = vec![0.0f32; kdim];
+    let mut k_norm = vec![0.0f32; kdim];
+    let mut v_new = vec![0.0f32; vdim];
+    let mut predicted = vec![0.0f32; vdim];
+    let mut readout = vec![0.0f32; vdim];
     let mut captured: Option<GdnState> = None;
     for t in 0..batch {
         let absolute = first + t;
@@ -1535,36 +1543,43 @@ fn gdn_forward_cached(
             } else {
                 h * k_heads / v_heads
             };
-            let q = l2norm_row(&row[kh * kdim..(kh + 1) * kdim]);
-            let k = l2norm_row(&row[q_len + kh * kdim..q_len + (kh + 1) * kdim]);
+            l2norm_into(&row[kh * kdim..(kh + 1) * kdim], &mut q_norm);
+            l2norm_into(&row[q_len + kh * kdim..q_len + (kh + 1) * kdim], &mut k_norm);
             let v = &row[q_len + q_len + h * vdim..q_len + q_len + (h + 1) * vdim];
             let beta = 1.0 / (1.0 + (-beta_raw[t * v_heads + h]).exp());
             let g = -(layer.a_log[h].exp()) * softplus(a_raw[t * v_heads + h] + layer.dt_bias[h]);
             let decay = g.exp();
             let base = h * kdim * vdim;
-            for index in 0..kdim * vdim {
-                state[base + index] *= decay;
+            simd::scale_in_place(&mut state[base..base + kdim * vdim], decay);
+            predicted.fill(0.0);
+            for index in 0..kdim {
+                simd::add_scaled(
+                    &mut predicted,
+                    &state[base + index * vdim..base + (index + 1) * vdim],
+                    k_norm[index],
+                );
             }
-            let mut v_new = vec![0.0f32; vdim];
             for value in 0..vdim {
-                let mut pred = 0.0f32;
-                for index in 0..kdim {
-                    pred += state[base + index * vdim + value] * k[index];
-                }
-                v_new[value] = v[value] - pred;
+                v_new[value] = v[value] - predicted[value];
             }
             for index in 0..kdim {
-                for value in 0..vdim {
-                    state[base + index * vdim + value] += beta * k[index] * v_new[value];
-                }
+                simd::add_scaled(
+                    &mut state[base + index * vdim..base + (index + 1) * vdim],
+                    &v_new,
+                    beta * k_norm[index],
+                );
+            }
+            readout.fill(0.0);
+            for index in 0..kdim {
+                simd::add_scaled(
+                    &mut readout,
+                    &state[base + index * vdim..base + (index + 1) * vdim],
+                    q_norm[index],
+                );
             }
             let scale = 1.0 / (kdim as f32).sqrt();
             for value in 0..vdim {
-                let mut acc = 0.0f32;
-                for index in 0..kdim {
-                    acc += state[base + index * vdim + value] * q[index] * scale;
-                }
-                out[t * v_len + h * vdim + value] = acc;
+                out[t * v_len + h * vdim + value] = readout[value] * scale;
             }
         }
     }
