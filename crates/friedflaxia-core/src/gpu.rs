@@ -189,6 +189,27 @@ pub async fn ffn(
     }
 }
 
+/// Create a GPU-resident buffer handle; `None` when no backend is installed.
+#[cfg(target_arch = "wasm32")]
+pub fn handle_new(bytes: usize) -> Option<u32> {
+    imp::call0_u32("handleNew", bytes).map(|v| v as u32)
+}
+/// Release a GPU-resident handle.
+#[cfg(target_arch = "wasm32")]
+pub fn handle_release(id: u32) {
+    let _ = imp::call0_bool("handleRelease", id as usize);
+}
+/// Copy wasm memory into a GPU-resident handle (no wait).
+#[cfg(target_arch = "wasm32")]
+pub fn upload_handle(src: usize, bytes: usize, id: u32) -> bool {
+    imp::call3_bool("uploadHandle", src, bytes, id)
+}
+/// Read a GPU-resident handle back into wasm memory (one wait).
+#[cfg(target_arch = "wasm32")]
+pub async fn read_handle(id: u32, bytes: usize, dst: usize) -> bool {
+    imp::read_handle(id, bytes, dst).await
+}
+
 #[cfg(target_arch = "wasm32")]
 mod imp {
     use core::cell::RefCell;
@@ -298,6 +319,47 @@ mod imp {
             Ok(value) => value.as_bool().unwrap_or(false),
             Err(_) => false,
         }
+    }
+
+    pub fn call0_u32(name: &str, arg: usize) -> Option<f64> {
+        let backend = BACKEND.with(|slot| slot.borrow().clone())?;
+        let func = Reflect::get(&backend, &JsValue::from_str(name)).ok()?.dyn_into::<Function>().ok()?;
+        let args = Array::new();
+        args.push(&JsValue::from_f64(arg as f64));
+        func.apply(&backend, &args).ok()?.as_f64()
+    }
+
+    pub fn call0_bool(name: &str, arg: usize) -> Option<bool> {
+        let backend = BACKEND.with(|slot| slot.borrow().clone())?;
+        let func = Reflect::get(&backend, &JsValue::from_str(name)).ok()?.dyn_into::<Function>().ok()?;
+        let args = Array::new();
+        args.push(&JsValue::from_f64(arg as f64));
+        func.apply(&backend, &args).ok()?.as_bool()
+    }
+
+    pub fn call3_bool(name: &str, a: usize, b: usize, c: u32) -> bool {
+        let Some(backend) = BACKEND.with(|slot| slot.borrow().clone()) else { return false };
+        let func = match Reflect::get(&backend, &JsValue::from_str(name)).ok().and_then(|f| f.dyn_into::<Function>().ok()) { Some(f) => f, None => return false };
+        let args = Array::new();
+        args.push(&JsValue::from_f64(a as f64));
+        args.push(&JsValue::from_f64(b as f64));
+        args.push(&JsValue::from_f64(c as f64));
+        func.apply(&backend, &args).ok().and_then(|v| v.as_bool()).unwrap_or(false)
+    }
+
+    pub async fn read_handle(id: u32, bytes: usize, dst: usize) -> bool {
+        let Some((backend, func)) = BACKEND.with(|slot| {
+            let backend = slot.borrow().clone()?;
+            let func = Reflect::get(&backend, &JsValue::from_str("readHandle")).ok()?.dyn_into::<Function>().ok()?;
+            Some((backend, func))
+        }) else { return false };
+        let args = Array::new();
+        args.push(&JsValue::from_f64(id as f64));
+        args.push(&JsValue::from_f64(bytes as f64));
+        args.push(&JsValue::from_f64(dst as f64));
+        let Ok(result) = func.apply(&backend, &args) else { return false };
+        let Ok(promise) = result.dyn_into::<Promise>() else { return false };
+        matches!(JsFuture::from(promise).await, Ok(v) if v.as_bool().unwrap_or(false))
     }
 
     pub async fn matmul(
