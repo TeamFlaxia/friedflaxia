@@ -199,8 +199,8 @@ fn matmul_q8_i16(
     out: &mut [f32],
 ) {
     use core::arch::wasm32::{
-        i16x8_extend_high_i8x16, i16x8_extend_low_i8x16,
-        i32x4_add, i32x4_dot_i16x8, i32x4_extract_lane, v128_load,
+        f32x4, i16x8_extend_high_i8x16, i16x8_extend_low_i8x16, i32x4_add,
+        i32x4_dot_i16x8, i32x4_extract_lane, v128_load,
     };
     let blocks = cols / QK;
     let mut quantized = vec![0i16; n_tokens * cols];
@@ -219,44 +219,60 @@ fn matmul_q8_i16(
         }
     }
 
+    let zero = f32x4(0.0, 0.0, 0.0, 0.0);
+    // Four rows share the same input vectors. The previous row-at-a-time
+    // loop reloaded 4x more activation vectors than weights.
     for start_token in (0..n_tokens).step_by(MATMUL_TILE_TOKENS) {
-        let tile = (n_tokens - start_token).min(MATMUL_TILE_TOKENS);
-        for row in 0..rows {
-            let row_bytes = &weights[row * blocks * Q8_0_BLOCK_BYTES..];
-            let mut acc = [0.0f32; MATMUL_TILE_TOKENS];
-            for block in 0..blocks {
-                let bytes = &row_bytes[block * Q8_0_BLOCK_BYTES..][..Q8_0_BLOCK_BYTES];
-                let scale = f16_to_f32(u16::from_le_bytes([bytes[0], bytes[1]]));
+    let tile = (n_tokens - start_token).min(MATMUL_TILE_TOKENS);
+    for row_start in (0..rows).step_by(4) {
+        let row_count = (rows - row_start).min(4);
+        let mut acc = [[0.0f32; MATMUL_TILE_TOKENS]; 4];
+        let mut weight_scale = [0.0f32; 4];
+        for block in 0..blocks {
+            let mut weight = [[zero; 4]; 4];
+            for row in 0..row_count {
+                let bytes = &weights
+                    [(row_start + row) * blocks * Q8_0_BLOCK_BYTES + block * Q8_0_BLOCK_BYTES..]
+                    [..Q8_0_BLOCK_BYTES];
+                weight_scale[row] = f16_to_f32(u16::from_le_bytes([bytes[0], bytes[1]]));
                 let packed0 = unsafe { v128_load(bytes.as_ptr().add(2).cast()) };
                 let packed1 = unsafe { v128_load(bytes.as_ptr().add(18).cast()) };
-                let w0 = i16x8_extend_low_i8x16(packed0);
-                let w1 = i16x8_extend_high_i8x16(packed0);
-                let w2 = i16x8_extend_low_i8x16(packed1);
-                let w3 = i16x8_extend_high_i8x16(packed1);
-                for index in 0..tile {
-                    let token = start_token + index;
-                    let base = token * cols + block * QK;
-                    let x0 = unsafe { v128_load(quantized.as_ptr().add(base).cast()) };
-                    let x1 = unsafe { v128_load(quantized.as_ptr().add(base + 8).cast()) };
-                    let x2 = unsafe { v128_load(quantized.as_ptr().add(base + 16).cast()) };
-                    let x3 = unsafe { v128_load(quantized.as_ptr().add(base + 24).cast()) };
-                    let mut dot = i32x4_dot_i16x8(w0, x0);
-                    dot = i32x4_add(dot, i32x4_dot_i16x8(w1, x1));
-                    dot = i32x4_add(dot, i32x4_dot_i16x8(w2, x2));
-                    dot = i32x4_add(dot, i32x4_dot_i16x8(w3, x3));
+                weight[row] = [
+                    i16x8_extend_low_i8x16(packed0),
+                    i16x8_extend_high_i8x16(packed0),
+                    i16x8_extend_low_i8x16(packed1),
+                    i16x8_extend_high_i8x16(packed1),
+                ];
+            }
+            for index in 0..tile {
+                let token = start_token + index;
+                let base = token * cols + block * QK;
+                let x0 = unsafe { v128_load(quantized.as_ptr().add(base).cast()) };
+                let x1 = unsafe { v128_load(quantized.as_ptr().add(base + 8).cast()) };
+                let x2 = unsafe { v128_load(quantized.as_ptr().add(base + 16).cast()) };
+                let x3 = unsafe { v128_load(quantized.as_ptr().add(base + 24).cast()) };
+                for row in 0..row_count {
+                    let mut dot = i32x4_dot_i16x8(weight[row][0], x0);
+                    dot = i32x4_add(dot, i32x4_dot_i16x8(weight[row][1], x1));
+                    dot = i32x4_add(dot, i32x4_dot_i16x8(weight[row][2], x2));
+                    dot = i32x4_add(dot, i32x4_dot_i16x8(weight[row][3], x3));
                     let sum = i32x4_extract_lane::<0>(dot)
                         + i32x4_extract_lane::<1>(dot)
                         + i32x4_extract_lane::<2>(dot)
                         + i32x4_extract_lane::<3>(dot);
-                    acc[index] += scale
+                    acc[row][index] += weight_scale[row]
                         * scales[token * blocks + block]
                         * sum as f32;
                 }
             }
+        }
+        for row in 0..row_count {
             for index in 0..tile {
-                out[(start_token + index) * rows + row] = acc[index];
+                let token = start_token + index;
+                out[token * rows + row_start + row] = acc[row][index];
             }
         }
+    }
     }
 }
 
