@@ -128,6 +128,77 @@ fn validate_matmul(
     Ok(blocks)
 }
 
+
+/// Four dot products of one Q8_0 block against four input rows.
+///
+/// On wasm SIMD the 32 int8 weights are widened to f32x4 directly; the native
+/// fallback keeps the reference dequantize-then-dot path.
+#[inline]
+fn dot4_q8_block(q8: &[u8], b0: &[f32], b1: &[f32], b2: &[f32], b3: &[f32]) -> [f32; 4] {
+    debug_assert_eq!(q8.len(), QK);
+    debug_assert_eq!(b0.len(), QK);
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        if simd::is_enabled() {
+            return unsafe {
+                dot4_q8_wasm(q8.as_ptr(), b0.as_ptr(), b1.as_ptr(), b2.as_ptr(), b3.as_ptr())
+            };
+        }
+    }
+    let mut dequantized = [0.0f32; QK];
+    for (index, value) in dequantized.iter_mut().enumerate() {
+        *value = (q8[index] as i8) as f32;
+    }
+    simd::dot4(&dequantized, b0, b1, b2, b3)
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[target_feature(enable = "simd128")]
+unsafe fn dot4_q8_wasm(
+    q8: *const u8,
+    b0: *const f32,
+    b1: *const f32,
+    b2: *const f32,
+    b3: *const f32,
+) -> [f32; 4] {
+    use core::arch::wasm32::{
+        f32x4, f32x4_add, f32x4_convert_i32x4, f32x4_extract_lane, f32x4_mul,
+        i16x8_extend_high_i8x16, i16x8_extend_low_i8x16, i32x4_extend_high_i16x8,
+        i32x4_extend_low_i16x8, v128_load,
+    };
+    unsafe {
+        let zero = f32x4(0.0, 0.0, 0.0, 0.0);
+        let (mut a0, mut a1, mut a2, mut a3) = (zero, zero, zero, zero);
+        let mut index = 0;
+        while index < QK {
+            let packed = v128_load(q8.add(index).cast());
+            let lo = i16x8_extend_low_i8x16(packed);
+            let hi = i16x8_extend_high_i8x16(packed);
+            let weights = [
+                f32x4_convert_i32x4(i32x4_extend_low_i16x8(lo)),
+                f32x4_convert_i32x4(i32x4_extend_high_i16x8(lo)),
+                f32x4_convert_i32x4(i32x4_extend_low_i16x8(hi)),
+                f32x4_convert_i32x4(i32x4_extend_high_i16x8(hi)),
+            ];
+            for (lane, weight) in weights.iter().enumerate() {
+                let offset = index + lane * 4;
+                a0 = f32x4_add(a0, f32x4_mul(*weight, v128_load(b0.add(offset).cast())));
+                a1 = f32x4_add(a1, f32x4_mul(*weight, v128_load(b1.add(offset).cast())));
+                a2 = f32x4_add(a2, f32x4_mul(*weight, v128_load(b2.add(offset).cast())));
+                a3 = f32x4_add(a3, f32x4_mul(*weight, v128_load(b3.add(offset).cast())));
+            }
+            index += 16;
+        }
+        let sum = |v| {
+            f32x4_extract_lane::<0>(v)
+                + f32x4_extract_lane::<1>(v)
+                + f32x4_extract_lane::<2>(v)
+                + f32x4_extract_lane::<3>(v)
+        };
+        [sum(a0), sum(a1), sum(a2), sum(a3)]
+    }
+}
+
 /// Batched Q8_0 matmul: `out[token * rows + row] = dot(weights[row], inputs[token])`.
 ///
 /// The loop order is the whole point: one quantized weight block is dequantized
@@ -168,20 +239,17 @@ pub fn matmul_q8_0(
                 let bytes = &row_bytes[block * Q8_0_BLOCK_BYTES..(block + 1) * Q8_0_BLOCK_BYTES];
                 let scale = f16_to_f32(u16::from_le_bytes([bytes[0], bytes[1]]));
                 let offset = block * QK;
-                let mut dequantized = [0.0f32; QK];
-                for (index, value) in dequantized.iter_mut().enumerate() {
-                    *value = (bytes[2 + index] as i8) as f32;
-                }
-                // Four tokens share one dequantized weight block and one SIMD
-                // reduction pass; the tail keeps the ordinary dot kernel.
+                // Four tokens share one Q8 block; wasm SIMD widens the int8
+                // weights straight into f32x4 registers. The tail keeps the
+                // reference dequantize-then-dot path.
                 let mut index = 0;
                 while index + 4 <= tile {
                     let i0 = (start_token + index) * cols + offset;
                     let i1 = i0 + cols;
                     let i2 = i1 + cols;
                     let i3 = i2 + cols;
-                    let dots = simd::dot4(
-                        &dequantized,
+                    let dots = dot4_q8_block(
+                        &bytes[2..],
                         &inputs[i0..i0 + QK],
                         &inputs[i1..i1 + QK],
                         &inputs[i2..i2 + QK],
@@ -194,6 +262,10 @@ pub fn matmul_q8_0(
                 }
                 while index < tile {
                     let input_block = &inputs[(start_token + index) * cols + offset..][..QK];
+                    let mut dequantized = [0.0f32; QK];
+                    for (lane, value) in dequantized.iter_mut().enumerate() {
+                        *value = (bytes[2 + lane] as i8) as f32;
+                    }
                     acc[index] += scale * simd::dot(&dequantized, input_block);
                     index += 1;
                 }
