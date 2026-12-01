@@ -210,6 +210,33 @@ pub async fn read_handle(id: u32, bytes: usize, dst: usize) -> bool {
     imp::read_handle(id, bytes, dst).await
 }
 
+/// `matmul` into a GPU-resident handle; no readback, no wait.
+#[cfg(target_arch = "wasm32")]
+pub fn matmul_into(
+    tensor: TensorView<'_>,
+    src_handle: u32,
+    n_tokens: usize,
+    dst_handle: u32,
+    total_rows: usize,
+    row_base: usize,
+) -> bool {
+    if !imp::is_available() {
+        return false;
+    }
+    imp::matmul_into(
+        &tensor.info.name,
+        tensor.bytes.as_ptr() as usize,
+        tensor.bytes.len(),
+        tensor.rows(),
+        tensor.cols(),
+        src_handle,
+        n_tokens,
+        dst_handle,
+        total_rows,
+        row_base,
+    )
+}
+
 #[cfg(target_arch = "wasm32")]
 mod imp {
     use core::cell::RefCell;
@@ -344,6 +371,36 @@ mod imp {
         args.push(&JsValue::from_f64(a as f64));
         args.push(&JsValue::from_f64(b as f64));
         args.push(&JsValue::from_f64(c as f64));
+        func.apply(&backend, &args).ok().and_then(|v| v.as_bool()).unwrap_or(false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_into(
+        key: &str,
+        weights: usize,
+        weight_bytes: usize,
+        rows: usize,
+        cols: usize,
+        src: u32,
+        tokens: usize,
+        dst: u32,
+        total_rows: usize,
+        row_base: usize,
+    ) -> bool {
+        let Some(backend) = BACKEND.with(|slot| slot.borrow().clone()) else { return false };
+        let func = match Reflect::get(&backend, &JsValue::from_str("matmulInto")).ok().and_then(|f| f.dyn_into::<Function>().ok()) { Some(f) => f, None => return false };
+        let args = Array::new();
+        args.push(&JsValue::from_str(key));
+        args.push(&JsValue::from_f64(weights as f64));
+        args.push(&JsValue::from_f64(weight_bytes as f64));
+        args.push(&JsValue::from_f64(rows as f64));
+        args.push(&JsValue::from_f64(cols as f64));
+        args.push(&JsValue::from_f64(src as f64));
+        args.push(&JsValue::from_f64(tokens as f64));
+        args.push(&JsValue::from_f64(dst as f64));
+        args.push(&JsValue::from_f64(total_rows as f64));
+        args.push(&JsValue::from_f64(row_base as f64));
+        args.push(&JsValue::from_f64(0.0));
         func.apply(&backend, &args).ok().and_then(|v| v.as_bool()).unwrap_or(false)
     }
 
