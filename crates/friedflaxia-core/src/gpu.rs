@@ -237,32 +237,6 @@ pub fn matmul_into(
     )
 }
 
-/// GPU top-k over a GPU-resident `[tokens][vocab]` logits handle.
-#[cfg(target_arch = "wasm32")]
-pub async fn topk(
-    logits_handle: u32,
-    vocab: usize,
-    tokens: usize,
-    k: usize,
-    ids: &mut [u32],
-    scores: &mut [f32],
-    stats: &mut [f32],
-) -> bool {
-    if k > 8 || ids.len() < tokens * 8 || scores.len() < tokens * 8 || stats.len() < tokens * 2 {
-        return false;
-    }
-    imp::topk(
-        logits_handle,
-        vocab,
-        tokens,
-        k,
-        ids.as_mut_ptr() as usize,
-        scores.as_mut_ptr() as usize,
-        stats.as_mut_ptr() as usize,
-    )
-    .await
-}
-
 #[cfg(target_arch = "wasm32")]
 mod imp {
     use core::cell::RefCell;
@@ -428,33 +402,6 @@ mod imp {
         args.push(&JsValue::from_f64(row_base as f64));
         args.push(&JsValue::from_f64(0.0));
         func.apply(&backend, &args).ok().and_then(|v| v.as_bool()).unwrap_or(false)
-    }
-
-    pub async fn topk(
-        logits: u32,
-        vocab: usize,
-        tokens: usize,
-        k: usize,
-        ids: usize,
-        scores: usize,
-        stats: usize,
-    ) -> bool {
-        let Some((backend, func)) = BACKEND.with(|slot| {
-            let backend = slot.borrow().clone()?;
-            let func = Reflect::get(&backend, &JsValue::from_str("topk")).ok()?.dyn_into::<Function>().ok()?;
-            Some((backend, func))
-        }) else { return false };
-        let args = Array::new();
-        args.push(&JsValue::from_f64(logits as f64));
-        args.push(&JsValue::from_f64(vocab as f64));
-        args.push(&JsValue::from_f64(tokens as f64));
-        args.push(&JsValue::from_f64(k as f64));
-        args.push(&JsValue::from_f64(ids as f64));
-        args.push(&JsValue::from_f64(scores as f64));
-        args.push(&JsValue::from_f64(stats as f64));
-        let Ok(result) = func.apply(&backend, &args) else { return false };
-        let Ok(promise) = result.dyn_into::<Promise>() else { return false };
-        matches!(JsFuture::from(promise).await, Ok(v) if v.as_bool().unwrap_or(false))
     }
 
     pub async fn read_handle(id: u32, bytes: usize, dst: usize) -> bool {
