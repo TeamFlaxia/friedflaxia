@@ -1420,6 +1420,10 @@ async fn projected_topk_streaming(
     let output = output_tensor(gguf, file, config)?;
     let vocab_size = config.vocab_size;
     let k = top_k.min(vocab_size);
+    // T3: GPU-resident logits + GPU top-k; CPU streaming kept as a fallback.
+    if let Some(done) = projected_topk_streaming_gpu(config, output, &normed, positions, k, vocab_size).await {
+        return Ok(done);
+    }
     let mut stats: Vec<StreamStats> = (0..positions.len()).map(|_| StreamStats::new(k)).collect();
     let mut logits_ms = 0.0;
     let mut topk_ms = 0.0;
@@ -1524,6 +1528,78 @@ impl StreamStats {
             }
         }
     }
+}
+
+/// GPU-resident vocabulary projection + `logits_topk.wgsl`, `None` on any doubt
+/// so the caller keeps the verified CPU streaming path.
+async fn projected_topk_streaming_gpu(
+    config: &DllmConfig,
+    output: TensorView<'_>,
+    normed: &[f32],
+    positions: &[usize],
+    k: usize,
+    vocab_size: usize,
+) -> Option<(DenoiseTopKOutput, f64, f64)> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        if k == 0 || k > 8 || !crate::gpu::is_available() {
+            return None;
+        }
+        let width = config.n_embd;
+        let tokens = positions.len();
+        if normed.len() != tokens * width {
+            return None;
+        }
+        // The backend binds one [tokens][vocab] storage buffer. Stay below
+        // the 512 MiB limit it requests, or a large window silently falls
+        // back after a validation error.
+        if tokens
+            .checked_mul(vocab_size)
+            .and_then(|n| n.checked_mul(4))
+            .map_or(true, |bytes| bytes > 512 * 1024 * 1024)
+        {
+            return None;
+        }
+        let started = now_ms();
+        let logits_handle = crate::gpu::handle_new(tokens * vocab_size * 4)?;
+        let src_handle = crate::gpu::handle_new(tokens * width * 4)?;
+        let ok = crate::gpu::upload_handle(normed.as_ptr() as usize, tokens * width * 4, src_handle);
+        if !ok || !crate::gpu::matmul_into(output, src_handle, tokens, logits_handle, vocab_size, 0) {
+            crate::gpu::handle_release(logits_handle);
+            crate::gpu::handle_release(src_handle);
+            return None;
+        }
+        let logits_ms = now_ms() - started;
+        let started = now_ms();
+        let mut ids = vec![0u32; tokens * 8];
+        let mut scores = vec![0.0f32; tokens * 8];
+        let mut stats = vec![0.0f32; tokens * 2];
+        let ok = crate::gpu::topk(logits_handle, vocab_size, tokens, k, &mut ids, &mut scores, &mut stats).await;
+        crate::gpu::handle_release(logits_handle);
+        crate::gpu::handle_release(src_handle);
+        if !ok {
+            return None;
+        }
+        let topk_ms = now_ms() - started;
+        let mut token_ids = Vec::with_capacity(tokens * k);
+        let mut probabilities = Vec::with_capacity(tokens * k);
+        let mut confidence = Vec::with_capacity(tokens);
+        for t in 0..tokens {
+            let max = stats[t * 2];
+            let sum = stats[t * 2 + 1];
+            confidence.push(if sum > 0.0 { 1.0 / sum } else { 0.0 });
+            for j in 0..k {
+                let score = scores[t * 8 + j];
+                token_ids.push(ids[t * 8 + j]);
+                probabilities.push(if sum > 0.0 { (score - max).exp() / sum } else { 0.0 });
+            }
+        }
+        return Some((DenoiseTopKOutput {
+            positions: positions.to_vec(), token_ids, probabilities, confidence, vocab_size, top_k: k,
+        }, logits_ms, topk_ms));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    { let _ = (config, output, normed, positions, k, vocab_size); None }
 }
 
 fn score_from_value(value: f32) -> f32 {
@@ -1886,6 +1962,7 @@ async fn gdn_forward_cached(
 
     let mut history = vec![0.0f32; hist_len * qkv_dim];
     let mut state = vec![0.0f32; config.linear_state_len()];
+    let mut captured: Option<GdnState> = None;
     if let Some(init) = init {
         if init.conv.len() != history.len() || init.state.len() != state.len() {
             return Err(ModelError::Shape(format!("{} linear cache shape", layer.name)));
@@ -1893,6 +1970,10 @@ async fn gdn_forward_cached(
         history.copy_from_slice(&init.conv);
         state.copy_from_slice(&init.state);
     }
+    // Snapshot the state at `first` for the prefix cache: the GPU path returns
+    // only the state after the whole window.
+    let initial_history = history.clone();
+    let initial_state = state.clone();
 
     // Causal depthwise conv over q/k/v, then SiLU. `history` holds the
     // `kernel - 1` rows before `first`; row `t + 1` is appended after use.
@@ -1928,13 +2009,87 @@ async fn gdn_forward_cached(
     }
 
     simd::silu_in_place(&mut conved);
+
+    // T2: GPU recurrence. The prefix cache only needs the state at `first`,
+    // which is exactly the state we start from, so no mid-window snapshot is
+    // required in that case.
+    #[cfg(target_arch = "wasm32")]
+    {
+        let try_gpu = crate::gpu::is_available()
+            && k_heads == v_heads
+            && kdim == 128
+            && vdim == 128
+            && v_heads == 16
+            && (capture_at.is_none() || capture_at == Some(first));
+        if try_gpu {
+            let mut q_gpu = vec![0.0f32; batch * v_heads * kdim];
+            let mut k_gpu = vec![0.0f32; batch * v_heads * kdim];
+            let mut v_gpu = vec![0.0f32; batch * v_heads * vdim];
+            let mut g_gpu = vec![0.0f32; batch * v_heads];
+            for t in 0..batch {
+                let row = t * qkv_dim;
+                for h in 0..v_heads {
+                    let qd = (t * v_heads + h) * kdim;
+                    let vd = (t * v_heads + h) * vdim;
+                    q_gpu[qd..qd + kdim]
+                        .copy_from_slice(&conved[row + h * kdim..row + (h + 1) * kdim]);
+                    k_gpu[qd..qd + kdim].copy_from_slice(
+                        &conved[row + q_len + h * kdim..row + q_len + (h + 1) * kdim],
+                    );
+                    v_gpu[vd..vd + vdim].copy_from_slice(
+                        &conved[row + q_len + q_len + h * vdim..row + q_len + q_len + (h + 1) * vdim],
+                    );
+                    g_gpu[t * v_heads + h] = -(layer.a_log[h].exp())
+                        * softplus(a_raw[t * v_heads + h] + layer.dt_bias[h]);
+                }
+            }
+            let mut out_gpu = vec![0.0f32; batch * v_len];
+            let ok = crate::gpu::gdn(
+                q_gpu.as_ptr(),
+                k_gpu.as_ptr(),
+                v_gpu.as_ptr(),
+                beta_raw.as_ptr(),
+                g_gpu.as_ptr(),
+                z.as_ptr(),
+                layer.out_norm.as_ptr(),
+                state.as_ptr(),
+                batch,
+                v_heads,
+                out_gpu.as_mut_ptr(),
+                core::ptr::null_mut(),
+            )
+            .await;
+            if ok {
+                let projected = matmul(layer.w_out, &out_gpu, batch).await?;
+                if projected.len() != hidden.len() {
+                    return Err(ModelError::Shape(format!("{} linear output", layer.name)));
+                }
+                for (value, add) in hidden.iter_mut().zip(projected) {
+                    *value += add;
+                }
+                if capture_at == Some(first) {
+                    captured = Some(GdnState {
+                        conv: initial_history.clone(),
+                        state: initial_state.clone(),
+                    });
+                }
+                if capture_at.is_some() && captured.is_none() {
+                    return Err(ModelError::Shape(format!(
+                        "{} linear cache capture out of range",
+                        layer.name
+                    )));
+                }
+                return Ok(captured);
+            }
+        }
+    }
+
     let mut out = vec![0.0f32; batch * v_len];
     let mut q_norm = vec![0.0f32; kdim];
     let mut k_norm = vec![0.0f32; kdim];
     let mut v_new = vec![0.0f32; vdim];
     let mut predicted = vec![0.0f32; vdim];
     let mut readout = vec![0.0f32; vdim];
-    let mut captured: Option<GdnState> = None;
     for t in 0..batch {
         let absolute = first + t;
         if capture_at == Some(absolute) {

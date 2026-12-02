@@ -237,6 +237,47 @@ pub fn matmul_into(
     )
 }
 
+/// GPU GatedDeltaNet recurrence over a full token window.
+#[cfg(target_arch = "wasm32")]
+#[allow(clippy::too_many_arguments)]
+pub async fn gdn(
+    q: *const f32,
+    k: *const f32,
+    v: *const f32,
+    beta: *const f32,
+    g: *const f32,
+    z: *const f32,
+    norm: *const f32,
+    state: *const f32,
+    tokens: usize,
+    heads: usize,
+    out: *mut f32,
+    state_out: *mut f32,
+) -> bool {
+    imp::gdn(
+        q as usize, k as usize, v as usize, beta as usize, g as usize, z as usize,
+        norm as usize, state as usize, tokens, heads, out as usize, state_out as usize,
+    )
+    .await
+}
+
+/// GPU top-k over a GPU-resident `[tokens][vocab]` logits handle.
+#[cfg(target_arch = "wasm32")]
+pub async fn topk(
+    logits_handle: u32,
+    vocab: usize,
+    tokens: usize,
+    k: usize,
+    ids: &mut [u32],
+    scores: &mut [f32],
+    stats: &mut [f32],
+) -> bool {
+    if k > 8 || ids.len() < tokens * 8 || scores.len() < tokens * 8 || stats.len() < tokens * 2 {
+        return false;
+    }
+    imp::topk(logits_handle, vocab, tokens, k, ids.as_mut_ptr() as usize, scores.as_mut_ptr() as usize, stats.as_mut_ptr() as usize).await
+}
+
 #[cfg(target_arch = "wasm32")]
 mod imp {
     use core::cell::RefCell;
@@ -402,6 +443,43 @@ mod imp {
         args.push(&JsValue::from_f64(row_base as f64));
         args.push(&JsValue::from_f64(0.0));
         func.apply(&backend, &args).ok().and_then(|v| v.as_bool()).unwrap_or(false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn gdn(
+        q: usize, k: usize, v: usize, beta: usize, g: usize, z: usize, norm: usize,
+        state: usize, tokens: usize, heads: usize, out: usize, state_out: usize,
+    ) -> bool {
+        let Some((backend, func)) = BACKEND.with(|slot| {
+            let backend = slot.borrow().clone()?;
+            let func = Reflect::get(&backend, &JsValue::from_str("gdn")).ok()?.dyn_into::<Function>().ok()?;
+            Some((backend, func))
+        }) else { return false };
+        let args = Array::new();
+        for value in [
+            q as f64, k as f64, v as f64, beta as f64, g as f64, z as f64,
+            norm as f64, state as f64, tokens as f64, heads as f64, out as f64, state_out as f64,
+        ] {
+            args.push(&JsValue::from_f64(value));
+        }
+        let Ok(result) = func.apply(&backend, &args) else { return false };
+        let Ok(promise) = result.dyn_into::<Promise>() else { return false };
+        matches!(JsFuture::from(promise).await, Ok(v) if v.as_bool().unwrap_or(false))
+    }
+
+    pub async fn topk(
+        logits: u32, vocab: usize, tokens: usize, k: usize, ids: usize, scores: usize, stats: usize,
+    ) -> bool {
+        let Some((backend, func)) = BACKEND.with(|slot| {
+            let backend = slot.borrow().clone()?;
+            let func = Reflect::get(&backend, &JsValue::from_str("topk")).ok()?.dyn_into::<Function>().ok()?;
+            Some((backend, func))
+        }) else { return false };
+        let args = Array::new();
+        for v in [logits as f64, vocab as f64, tokens as f64, k as f64, ids as f64, scores as f64, stats as f64] { args.push(&JsValue::from_f64(v)); }
+        let Ok(result) = func.apply(&backend, &args) else { return false };
+        let Ok(promise) = result.dyn_into::<Promise>() else { return false };
+        matches!(JsFuture::from(promise).await, Ok(v) if v.as_bool().unwrap_or(false))
     }
 
     pub async fn read_handle(id: u32, bytes: usize, dst: usize) -> bool {
