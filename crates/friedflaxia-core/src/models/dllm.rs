@@ -1420,6 +1420,15 @@ async fn projected_topk_streaming(
     let output = output_tensor(gguf, file, config)?;
     let vocab_size = config.vocab_size;
     let k = top_k.min(vocab_size);
+    // T3: GPU-resident logits + GPU top-k; CPU streaming kept as a fallback.
+    if let Some(done) = projected_topk_streaming_gpu(
+        config, output, &normed, positions, k, vocab_size,
+    )
+    .await
+    {
+        return Ok(done);
+    }
+    let output = output;
     let mut stats: Vec<StreamStats> = (0..positions.len()).map(|_| StreamStats::new(k)).collect();
     let mut logits_ms = 0.0;
     let mut topk_ms = 0.0;
@@ -1523,6 +1532,99 @@ impl StreamStats {
                 self.sum += (value - self.max).exp();
             }
         }
+    }
+}
+
+/// GPU-resident vocabulary projection + `logits_topk.wgsl`, with a `None`
+/// return so the caller keeps the CPU streaming path.
+async fn projected_topk_streaming_gpu(
+    config: &DllmConfig,
+    output: TensorView<'_>,
+    normed: &[f32],
+    positions: &[usize],
+    k: usize,
+    vocab_size: usize,
+) -> Option<(DenoiseTopKOutput, f64, f64)> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        if k == 0 || k > 8 || !crate::gpu::is_available() {
+            return None;
+        }
+        let width = config.n_embd;
+        let tokens = positions.len();
+        if normed.len() != tokens * width {
+            return None;
+        }
+        let started = now_ms();
+        let mut logits_ms = 0.0;
+        let mut topk_ms = 0.0;
+        let logits_handle = crate::gpu::handle_new(tokens * vocab_size * 4)?;
+        let src_handle = crate::gpu::handle_new(tokens * width * 4)?;
+        let mut cleanup = || {
+            crate::gpu::handle_release(logits_handle);
+            crate::gpu::handle_release(src_handle);
+        };
+        if !crate::gpu::upload_handle(
+            normed.as_ptr() as usize,
+            tokens * width * 4,
+            src_handle,
+        ) {
+            cleanup();
+            return None;
+        }
+        // One dispatch for the whole vocabulary; the backend chunks internally.
+        if !crate::gpu::matmul_into(output, src_handle, tokens, logits_handle, vocab_size, 0) {
+            cleanup();
+            return None;
+        }
+        logits_ms = now_ms() - started;
+        let started = now_ms();
+        let mut ids = vec![0u32; tokens * 8];
+        let mut scores = vec![0.0f32; tokens * 8];
+        let mut stats = vec![0.0f32; tokens * 2];
+        let ok = crate::gpu::topk(
+            logits_handle, vocab_size, tokens, k, &mut ids, &mut scores, &mut stats,
+        )
+        .await;
+        cleanup();
+        if !ok {
+            return None;
+        }
+        topk_ms = now_ms() - started;
+        let mut token_ids = Vec::with_capacity(tokens * k);
+        let mut probabilities = Vec::with_capacity(tokens * k);
+        let mut confidence = Vec::with_capacity(tokens);
+        for t in 0..tokens {
+            let max = stats[t * 2];
+            let sum = stats[t * 2 + 1];
+            confidence.push(if sum > 0.0 { 1.0 / sum } else { 0.0 });
+            for j in 0..k {
+                let score = scores[t * 8 + j];
+                token_ids.push(ids[t * 8 + j]);
+                probabilities.push(if sum > 0.0 {
+                    (score - max).exp() / sum
+                } else {
+                    0.0
+                });
+            }
+        }
+        return Some((
+            DenoiseTopKOutput {
+                positions: positions.to_vec(),
+                token_ids,
+                probabilities,
+                confidence,
+                vocab_size,
+                top_k: k,
+            },
+            logits_ms,
+            topk_ms,
+        ));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (config, output, normed, positions, k, vocab_size);
+        None
     }
 }
 
