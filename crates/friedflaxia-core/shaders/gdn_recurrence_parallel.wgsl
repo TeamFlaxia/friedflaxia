@@ -80,23 +80,25 @@ fn main(
     }
 
     let decay = exp(g_in[sbase]);
-    for (var kk = 0u; kk < K; kk = kk + 1u) {
-      state_out[base + kk * V + j] = state_out[base + kk * V + j] * decay;
-    }
+    let beta = 1.0 / (1.0 + exp(-beta_in[sbase]));
 
+    // Fuse decay+predicted and update+readout: each state cell is touched in
+    // two loops instead of four, halving global state traffic per token.
     var predicted = 0.0;
     for (var kk = 0u; kk < K; kk = kk + 1u) {
-      predicted = predicted + state_out[base + kk * V + j] * kn[kk];
+      let idx = base + kk * V + j;
+      let decayed = state_out[idx] * decay;
+      state_out[idx] = decayed;
+      predicted = predicted + decayed * kn[kk];
     }
     let vnew = v_in[vbase + j] - predicted;
-    let beta = 1.0 / (1.0 + exp(-beta_in[sbase]));
-    for (var kk = 0u; kk < K; kk = kk + 1u) {
-      state_out[base + kk * V + j] = state_out[base + kk * V + j] + vnew * (beta * kn[kk]);
-    }
 
     var readout = 0.0;
     for (var kk = 0u; kk < K; kk = kk + 1u) {
-      readout = readout + state_out[base + kk * V + j] * qn[kk];
+      let idx = base + kk * V + j;
+      let updated = state_out[idx] + vnew * (beta * kn[kk]);
+      state_out[idx] = updated;
+      readout = readout + updated * qn[kk];
     }
     readout = readout * scale;
 
