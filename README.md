@@ -172,6 +172,14 @@ cargo run --example inspect -- /path/to/model.gguf
 The parser only needs the header and the alignment padding, so a bounded HTTP Range
 request is enough for inspection.
 
+## Credits
+
+- [GGUF](https://github.com/ggml-org/ggml) from the ggml / llama.cpp project — the model file format
+- [wasm-bindgen](https://rustwasm.github.io/wasm-bindgen/) / [js-sys](https://github.com/rustwasm/wasm-bindgen/tree/main/crates/js-sys) / [wasm-bindgen-futures](https://rustwasm.github.io/wasm-bindgen/) — WebAssembly bindings
+- [libm](https://github.com/rust-lang/libm) (a port of musl's libm) — portable math
+- [fancy-regex](https://github.com/fancy-regex/fancy-regex) / [regex](https://github.com/rust-lang/regex) — tokenizer regexes
+- [serde](https://serde.rs/) / [serde_json](https://github.com/serde-rs/json) — JSON
+
 ## License
 
 MIT
