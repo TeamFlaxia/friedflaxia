@@ -31,8 +31,7 @@ fn check_real_logits(gguf: &Gguf, bytes: &[u8]) {
         let cached = session
             .denoise_step(&tokens, &positions, block)
             .expect("cached step");
-        let oracle =
-            denoise_step(gguf, bytes, &tokens, &positions, block).expect("uncached step");
+        let oracle = denoise_step(gguf, bytes, &tokens, &positions, block).expect("uncached step");
         let max_diff = cached
             .logits
             .iter()
@@ -77,8 +76,9 @@ fn main() {
     );
 
     let started = Instant::now();
-    let (oracle, _) = denoise_topk_with_lora_timed(&gguf, &bytes, &tokens, &positions, block, 8, None)
-        .expect("uncached");
+    let (oracle, _) =
+        denoise_topk_with_lora_timed(&gguf, &bytes, &tokens, &positions, block, 8, None)
+            .expect("uncached");
     let uncached_ms = started.elapsed().as_secs_f64() * 1000.0;
 
     let mut session = DllmSession::new(&gguf, &bytes).expect("session");

@@ -11,13 +11,17 @@ use std::env;
 use std::time::Instant;
 
 fn main() {
-    let path = env::args().nth(1).unwrap_or_else(|| {
-        "artifacts/qwen35-0.8b-diffusion-q4_0.gguf".to_owned()
-    });
+    let path = env::args()
+        .nth(1)
+        .unwrap_or_else(|| "artifacts/qwen35-0.8b-diffusion-q4_0.gguf".to_owned());
     let bytes = std::fs::read(&path).expect("read GGUF");
     let gguf = Gguf::parse(&bytes).expect("parse GGUF");
     let config = DllmConfig::from_gguf(&gguf).expect("config");
-    let linear = config.layer_kinds.iter().filter(|kind| matches!(kind, friedflaxia_core::models::dllm::LayerKind::Linear)).count();
+    let linear = config
+        .layer_kinds
+        .iter()
+        .filter(|kind| matches!(kind, friedflaxia_core::models::dllm::LayerKind::Linear))
+        .count();
     println!(
         "arch={} layers={} linear={} embd={} ff={} heads={}/{} head_dim={} rotary={} vocab={}",
         gguf.metadata("general.architecture")
