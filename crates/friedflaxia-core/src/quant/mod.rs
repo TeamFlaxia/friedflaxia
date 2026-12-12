@@ -5,6 +5,7 @@
 
 mod bf16;
 mod f16;
+mod int8_embedding;
 mod matvec;
 mod q4_0;
 mod q4_1;
@@ -13,6 +14,7 @@ mod q8_0;
 
 pub use bf16::dequantize_bf16;
 pub use f16::{f16_to_f32, f32_to_f16};
+pub use int8_embedding::{Int8Embedding, dequantize_int8, dot_int8, quantize_int8, score_int8};
 pub use matvec::{
     MATMUL_TILE_TOKENS, MatvecError, matmul_q4_0, matmul_q8_0, matvec_bf16, matvec_f32,
     matvec_q4_0, matvec_q4_1, matvec_q6_k, matvec_q8_0,
