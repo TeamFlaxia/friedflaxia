@@ -23,7 +23,6 @@ pub fn is_enabled() -> bool {
     SIMD_ENABLED.load(Ordering::Relaxed)
 }
 
-
 /// Multiply every element in place.
 pub fn scale_in_place(values: &mut [f32], scale: f32) {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]

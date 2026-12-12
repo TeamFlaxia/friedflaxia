@@ -37,11 +37,7 @@ pub fn set_backend(backend: Option<js_sys::Object>) {
 /// Returns `None` when there is no backend, the tensor is not Q8_0, or the
 /// backend declined (for example because the device ran out of memory), so
 /// callers always fall back to the CPU kernel.
-pub async fn matmul(
-    tensor: TensorView<'_>,
-    input: &[f32],
-    n_tokens: usize,
-) -> Option<Vec<f32>> {
+pub async fn matmul(tensor: TensorView<'_>, input: &[f32], n_tokens: usize) -> Option<Vec<f32>> {
     #[cfg(target_arch = "wasm32")]
     {
         if !imp::is_available() {
@@ -128,13 +124,8 @@ pub async fn matmul_group(
         for (index, out) in outs.iter_mut().enumerate() {
             descriptors[index].5 = out.as_mut_ptr() as usize;
         }
-        let handled = imp::matmul_group(
-            &descriptors,
-            input.as_ptr() as usize,
-            input.len(),
-            n_tokens,
-        )
-        .await;
+        let handled =
+            imp::matmul_group(&descriptors, input.as_ptr() as usize, input.len(), n_tokens).await;
         if handled {
             return Some(outs);
         }
@@ -176,11 +167,36 @@ pub async fn ffn(
             }
         }
         let items = [
-            (gate.info.name.clone(), gate.bytes.as_ptr() as usize, gate.bytes.len(), gate.rows(), cols),
-            (up.info.name.clone(), up.bytes.as_ptr() as usize, up.bytes.len(), up.rows(), cols),
-            (down.info.name.clone(), down.bytes.as_ptr() as usize, down.bytes.len(), down.rows(), down.cols()),
+            (
+                gate.info.name.clone(),
+                gate.bytes.as_ptr() as usize,
+                gate.bytes.len(),
+                gate.rows(),
+                cols,
+            ),
+            (
+                up.info.name.clone(),
+                up.bytes.as_ptr() as usize,
+                up.bytes.len(),
+                up.rows(),
+                cols,
+            ),
+            (
+                down.info.name.clone(),
+                down.bytes.as_ptr() as usize,
+                down.bytes.len(),
+                down.rows(),
+                down.cols(),
+            ),
         ];
-        imp::ffn(&items, input.as_ptr() as usize, n_tokens, out.as_mut_ptr() as usize, out.len()).await
+        imp::ffn(
+            &items,
+            input.as_ptr() as usize,
+            n_tokens,
+            out.as_mut_ptr() as usize,
+            out.len(),
+        )
+        .await
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -255,8 +271,18 @@ pub async fn gdn(
     state_out: *mut f32,
 ) -> bool {
     imp::gdn(
-        q as usize, k as usize, v as usize, beta as usize, g as usize, z as usize,
-        norm as usize, state as usize, tokens, heads, out as usize, state_out as usize,
+        q as usize,
+        k as usize,
+        v as usize,
+        beta as usize,
+        g as usize,
+        z as usize,
+        norm as usize,
+        state as usize,
+        tokens,
+        heads,
+        out as usize,
+        state_out as usize,
     )
     .await
 }
@@ -275,7 +301,16 @@ pub async fn topk(
     if k > 8 || ids.len() < tokens * 8 || scores.len() < tokens * 8 || stats.len() < tokens * 2 {
         return false;
     }
-    imp::topk(logits_handle, vocab, tokens, k, ids.as_mut_ptr() as usize, scores.as_mut_ptr() as usize, stats.as_mut_ptr() as usize).await
+    imp::topk(
+        logits_handle,
+        vocab,
+        tokens,
+        k,
+        ids.as_mut_ptr() as usize,
+        scores.as_mut_ptr() as usize,
+        stats.as_mut_ptr() as usize,
+    )
+    .await
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -391,7 +426,10 @@ mod imp {
 
     pub fn call0_u32(name: &str, arg: usize) -> Option<f64> {
         let backend = BACKEND.with(|slot| slot.borrow().clone())?;
-        let func = Reflect::get(&backend, &JsValue::from_str(name)).ok()?.dyn_into::<Function>().ok()?;
+        let func = Reflect::get(&backend, &JsValue::from_str(name))
+            .ok()?
+            .dyn_into::<Function>()
+            .ok()?;
         let args = Array::new();
         args.push(&JsValue::from_f64(arg as f64));
         func.apply(&backend, &args).ok()?.as_f64()
@@ -399,20 +437,34 @@ mod imp {
 
     pub fn call0_bool(name: &str, arg: usize) -> Option<bool> {
         let backend = BACKEND.with(|slot| slot.borrow().clone())?;
-        let func = Reflect::get(&backend, &JsValue::from_str(name)).ok()?.dyn_into::<Function>().ok()?;
+        let func = Reflect::get(&backend, &JsValue::from_str(name))
+            .ok()?
+            .dyn_into::<Function>()
+            .ok()?;
         let args = Array::new();
         args.push(&JsValue::from_f64(arg as f64));
         func.apply(&backend, &args).ok()?.as_bool()
     }
 
     pub fn call3_bool(name: &str, a: usize, b: usize, c: u32) -> bool {
-        let Some(backend) = BACKEND.with(|slot| slot.borrow().clone()) else { return false };
-        let func = match Reflect::get(&backend, &JsValue::from_str(name)).ok().and_then(|f| f.dyn_into::<Function>().ok()) { Some(f) => f, None => return false };
+        let Some(backend) = BACKEND.with(|slot| slot.borrow().clone()) else {
+            return false;
+        };
+        let func = match Reflect::get(&backend, &JsValue::from_str(name))
+            .ok()
+            .and_then(|f| f.dyn_into::<Function>().ok())
+        {
+            Some(f) => f,
+            None => return false,
+        };
         let args = Array::new();
         args.push(&JsValue::from_f64(a as f64));
         args.push(&JsValue::from_f64(b as f64));
         args.push(&JsValue::from_f64(c as f64));
-        func.apply(&backend, &args).ok().and_then(|v| v.as_bool()).unwrap_or(false)
+        func.apply(&backend, &args)
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -428,8 +480,16 @@ mod imp {
         total_rows: usize,
         row_base: usize,
     ) -> bool {
-        let Some(backend) = BACKEND.with(|slot| slot.borrow().clone()) else { return false };
-        let func = match Reflect::get(&backend, &JsValue::from_str("matmulInto")).ok().and_then(|f| f.dyn_into::<Function>().ok()) { Some(f) => f, None => return false };
+        let Some(backend) = BACKEND.with(|slot| slot.borrow().clone()) else {
+            return false;
+        };
+        let func = match Reflect::get(&backend, &JsValue::from_str("matmulInto"))
+            .ok()
+            .and_then(|f| f.dyn_into::<Function>().ok())
+        {
+            Some(f) => f,
+            None => return false,
+        };
         let args = Array::new();
         args.push(&JsValue::from_str(key));
         args.push(&JsValue::from_f64(weights as f64));
@@ -442,58 +502,124 @@ mod imp {
         args.push(&JsValue::from_f64(total_rows as f64));
         args.push(&JsValue::from_f64(row_base as f64));
         args.push(&JsValue::from_f64(0.0));
-        func.apply(&backend, &args).ok().and_then(|v| v.as_bool()).unwrap_or(false)
+        func.apply(&backend, &args)
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
     }
 
     #[allow(clippy::too_many_arguments)]
     pub async fn gdn(
-        q: usize, k: usize, v: usize, beta: usize, g: usize, z: usize, norm: usize,
-        state: usize, tokens: usize, heads: usize, out: usize, state_out: usize,
+        q: usize,
+        k: usize,
+        v: usize,
+        beta: usize,
+        g: usize,
+        z: usize,
+        norm: usize,
+        state: usize,
+        tokens: usize,
+        heads: usize,
+        out: usize,
+        state_out: usize,
     ) -> bool {
         let Some((backend, func)) = BACKEND.with(|slot| {
             let backend = slot.borrow().clone()?;
-            let func = Reflect::get(&backend, &JsValue::from_str("gdn")).ok()?.dyn_into::<Function>().ok()?;
+            let func = Reflect::get(&backend, &JsValue::from_str("gdn"))
+                .ok()?
+                .dyn_into::<Function>()
+                .ok()?;
             Some((backend, func))
-        }) else { return false };
+        }) else {
+            return false;
+        };
         let args = Array::new();
         for value in [
-            q as f64, k as f64, v as f64, beta as f64, g as f64, z as f64,
-            norm as f64, state as f64, tokens as f64, heads as f64, out as f64, state_out as f64,
+            q as f64,
+            k as f64,
+            v as f64,
+            beta as f64,
+            g as f64,
+            z as f64,
+            norm as f64,
+            state as f64,
+            tokens as f64,
+            heads as f64,
+            out as f64,
+            state_out as f64,
         ] {
             args.push(&JsValue::from_f64(value));
         }
-        let Ok(result) = func.apply(&backend, &args) else { return false };
-        let Ok(promise) = result.dyn_into::<Promise>() else { return false };
+        let Ok(result) = func.apply(&backend, &args) else {
+            return false;
+        };
+        let Ok(promise) = result.dyn_into::<Promise>() else {
+            return false;
+        };
         matches!(JsFuture::from(promise).await, Ok(v) if v.as_bool().unwrap_or(false))
     }
 
     pub async fn topk(
-        logits: u32, vocab: usize, tokens: usize, k: usize, ids: usize, scores: usize, stats: usize,
+        logits: u32,
+        vocab: usize,
+        tokens: usize,
+        k: usize,
+        ids: usize,
+        scores: usize,
+        stats: usize,
     ) -> bool {
         let Some((backend, func)) = BACKEND.with(|slot| {
             let backend = slot.borrow().clone()?;
-            let func = Reflect::get(&backend, &JsValue::from_str("topk")).ok()?.dyn_into::<Function>().ok()?;
+            let func = Reflect::get(&backend, &JsValue::from_str("topk"))
+                .ok()?
+                .dyn_into::<Function>()
+                .ok()?;
             Some((backend, func))
-        }) else { return false };
+        }) else {
+            return false;
+        };
         let args = Array::new();
-        for v in [logits as f64, vocab as f64, tokens as f64, k as f64, ids as f64, scores as f64, stats as f64] { args.push(&JsValue::from_f64(v)); }
-        let Ok(result) = func.apply(&backend, &args) else { return false };
-        let Ok(promise) = result.dyn_into::<Promise>() else { return false };
+        for v in [
+            logits as f64,
+            vocab as f64,
+            tokens as f64,
+            k as f64,
+            ids as f64,
+            scores as f64,
+            stats as f64,
+        ] {
+            args.push(&JsValue::from_f64(v));
+        }
+        let Ok(result) = func.apply(&backend, &args) else {
+            return false;
+        };
+        let Ok(promise) = result.dyn_into::<Promise>() else {
+            return false;
+        };
         matches!(JsFuture::from(promise).await, Ok(v) if v.as_bool().unwrap_or(false))
     }
 
     pub async fn read_handle(id: u32, bytes: usize, dst: usize) -> bool {
         let Some((backend, func)) = BACKEND.with(|slot| {
             let backend = slot.borrow().clone()?;
-            let func = Reflect::get(&backend, &JsValue::from_str("readHandle")).ok()?.dyn_into::<Function>().ok()?;
+            let func = Reflect::get(&backend, &JsValue::from_str("readHandle"))
+                .ok()?
+                .dyn_into::<Function>()
+                .ok()?;
             Some((backend, func))
-        }) else { return false };
+        }) else {
+            return false;
+        };
         let args = Array::new();
         args.push(&JsValue::from_f64(id as f64));
         args.push(&JsValue::from_f64(bytes as f64));
         args.push(&JsValue::from_f64(dst as f64));
-        let Ok(result) = func.apply(&backend, &args) else { return false };
-        let Ok(promise) = result.dyn_into::<Promise>() else { return false };
+        let Ok(result) = func.apply(&backend, &args) else {
+            return false;
+        };
+        let Ok(promise) = result.dyn_into::<Promise>() else {
+            return false;
+        };
         matches!(JsFuture::from(promise).await, Ok(v) if v.as_bool().unwrap_or(false))
     }
 

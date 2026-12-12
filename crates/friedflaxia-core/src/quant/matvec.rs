@@ -128,7 +128,6 @@ fn validate_matmul(
     Ok(blocks)
 }
 
-
 /// Dequantize one Q8_0 block once; the f32 values are reused by every token
 /// in the matmul tile.
 #[inline]
@@ -183,7 +182,6 @@ unsafe fn dequantize_q8_wasm(q8: *const u8, out: *mut f32) {
     }
 }
 
-
 /// Q8_0 weights × per-block i16 activations, using wasm `i32x4.dot_i16x8_s`.
 ///
 /// Activation blocks are quantized once per matmul call and reused by every
@@ -204,7 +202,9 @@ fn matmul_q8_i16(
     for token in 0..n_tokens {
         for block in 0..blocks {
             let source = &inputs[token * cols + block * QK..][..QK];
-            let max = source.iter().fold(0.0f32, |max, value| max.max(value.abs()));
+            let max = source
+                .iter()
+                .fold(0.0f32, |max, value| max.max(value.abs()));
             let scale = if max > 0.0 { max / 32767.0 } else { 1.0 };
             let inv = if max > 0.0 { 32767.0 / max } else { 0.0 };
             scales[token * blocks + block] = scale;
@@ -227,7 +227,15 @@ fn matmul_q8_i16(
             let mut row_start = 0;
             while row_start < full_rows {
                 q8_tile::<8, 4>(
-                    weights, blocks, cols, &quantized, &scales, rows, out, row_start, token_start,
+                    weights,
+                    blocks,
+                    cols,
+                    &quantized,
+                    &scales,
+                    rows,
+                    out,
+                    row_start,
+                    token_start,
                 );
                 row_start += 8;
             }
@@ -251,7 +259,15 @@ fn matmul_q8_i16(
             let mut token_start = 0;
             while token_start < n_tokens {
                 q8_tile::<1, 1>(
-                    weights, blocks, cols, &quantized, &scales, rows, out, row_start, token_start,
+                    weights,
+                    blocks,
+                    cols,
+                    &quantized,
+                    &scales,
+                    rows,
+                    out,
+                    row_start,
+                    token_start,
                 );
                 token_start += 1;
             }

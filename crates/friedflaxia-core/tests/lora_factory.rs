@@ -3,11 +3,11 @@
 //! must be accepted by the offline train writer.
 
 use friedflaxia_core::gguf::{Gguf, ParseOptions, Value};
+use friedflaxia_core::models::dllm::LayerKind;
 use friedflaxia_core::models::dllm::{DllmConfig, denoise_step, denoise_step_with_lora};
 use friedflaxia_core::models::lora::{LoraModel, LoraModule};
 use friedflaxia_core::train::lora_factory::{build_seed_adapter, build_zero_adapter, expert_seed};
 use friedflaxia_core::train::lora_weights::LoraWeights;
-use friedflaxia_core::models::dllm::LayerKind;
 use friedflaxia_core::train::rng::SplitMix64;
 
 const RANK: u32 = 4;
