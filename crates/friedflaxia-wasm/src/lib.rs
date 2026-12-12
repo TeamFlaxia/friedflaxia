@@ -8,12 +8,14 @@ use friedflaxia_core::gguf::{Gguf, ParseOptions};
 use friedflaxia_core::models::d1_audio::encode_audio as encode_d1_audio;
 use friedflaxia_core::models::d1_vision::encode_image as encode_d1_image;
 use friedflaxia_core::models::d1omni::{decision_logits, decision_logits_with_prefix};
+#[cfg(target_arch = "wasm32")]
 use friedflaxia_core::models::dllm::{
-    DenoiseStepOutput, DenoiseTimings, DenoiseTopKOutput, DllmConfig, PrefixCache,
+    DenoiseStepOutput, DenoiseTimings, DenoiseTopKOutput,
     denoise_step_with_lora as dllm_denoise_step, denoise_topk_with_lora as dllm_denoise_topk,
     denoise_topk_with_lora_timed as dllm_denoise_topk_timed,
     denoise_topk_with_session_cache_timed as dllm_denoise_topk_session,
 };
+use friedflaxia_core::models::dllm::{DllmConfig, PrefixCache};
 use friedflaxia_core::models::embeddinggemma::{
     embed_text, embed_text_compact, embed_text_with_features,
 };
@@ -27,6 +29,7 @@ use friedflaxia_core::tokenizer::{BpeTokenizer, UnigramTokenizer};
 use std::fmt;
 use std::future::Future;
 use wasm_bindgen::prelude::*;
+#[cfg(target_arch = "wasm32")]
 use wasm_bindgen_futures::JsFuture;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -304,6 +307,7 @@ impl Engine {
     }
 
     /// One masked-diffusion denoising step returning full per-position logits.
+    #[cfg(target_arch = "wasm32")]
     pub async fn denoise_step(
         &self,
         tokens: &[u32],
@@ -326,6 +330,7 @@ impl Engine {
     }
 
     /// One denoising step returning the top-k candidates per position.
+    #[cfg(target_arch = "wasm32")]
     pub async fn denoise_topk(
         &self,
         tokens: &[u32],
@@ -351,6 +356,7 @@ impl Engine {
 
     /// One denoising step with per-stage timings (used by the host latency log).
     #[allow(clippy::too_many_arguments)]
+    #[cfg(target_arch = "wasm32")]
     pub async fn denoise_topk_timed(
         &self,
         tokens: &[u32],
@@ -493,7 +499,10 @@ fn argmax(values: &[f32]) -> Result<u32, EngineError> {
 /// engine to the wasm SIMD kernels.
 #[wasm_bindgen(js_name = setGpuBackend)]
 pub fn set_gpu_backend(backend: Option<js_sys::Object>) {
+    #[cfg(target_arch = "wasm32")]
     friedflaxia_core::gpu::set_backend(backend);
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = backend;
 }
 
 /// The module's `WebAssembly.Memory`, so the host can build zero-copy views.
@@ -619,6 +628,7 @@ impl Model {
     /// Returns `{ logits: Float32Array, positions: Uint32Array, confidence:
     /// Float32Array, vocabSize: number }`. `logits` is row-major
     /// `[positions.len()][vocabSize]`.
+    #[cfg(target_arch = "wasm32")]
     pub async fn denoise_step(
         &self,
         tokens: &[u32],
@@ -668,6 +678,7 @@ impl Model {
     /// Returns `{ positions, tokenIds, probabilities, confidence, vocabSize,
     /// topK }`. `tokenIds`/`probabilities` are row-major
     /// `[positions.len()][topK]`.
+    #[cfg(target_arch = "wasm32")]
     pub async fn denoise_topk(
         &self,
         tokens: &[u32],
@@ -749,6 +760,7 @@ impl Model {
     /// Stream greedy tokens to `on_token(token_id)`. The callback may return a
     /// Promise; generation waits for it before decoding the next token, so the
     /// host can pause, cancel or throttle the stream.
+    #[cfg(target_arch = "wasm32")]
     pub async fn generate_stream(
         &self,
         prompt_ids: &[u32],
@@ -824,6 +836,7 @@ impl DllmSession {
     /// `timing` diagnostics used by the host latency log.
     #[wasm_bindgen(js_name = denoiseTopK)]
     #[allow(clippy::too_many_arguments)]
+    #[cfg(target_arch = "wasm32")]
     pub async fn denoise_topk(
         &mut self,
         model: &Model,
@@ -1139,6 +1152,7 @@ pub fn set_simd_enabled(enabled: bool) {
 
 /// Attach `timing: { forwardMs, logitsMs, topkMs, totalMs }` to a denoise
 /// result. Additive only: the existing output fields are untouched.
+#[cfg(target_arch = "wasm32")]
 fn set_timings(object: &js_sys::Object, timings: DenoiseTimings) -> Result<(), JsValue> {
     let timing = js_sys::Object::new();
     for (name, value) in [
