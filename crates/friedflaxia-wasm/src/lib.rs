@@ -14,12 +14,15 @@ use friedflaxia_core::models::dllm::{
     denoise_topk_with_lora_timed as dllm_denoise_topk_timed,
     denoise_topk_with_session_cache_timed as dllm_denoise_topk_session,
 };
-use friedflaxia_core::models::embeddinggemma::{embed_text, embed_text_with_features};
+use friedflaxia_core::models::embeddinggemma::{
+    embed_text, embed_text_compact, embed_text_with_features,
+};
 use friedflaxia_core::models::gemma_audio::encode_audio;
 use friedflaxia_core::models::gemma_vision::encode_image;
 use friedflaxia_core::models::lora::LoraModel;
 use friedflaxia_core::models::nudenet::NudeNet;
 use friedflaxia_core::models::plamo3::{PlamoSession, next_token};
+use friedflaxia_core::quant::Int8Embedding;
 use friedflaxia_core::tokenizer::{BpeTokenizer, UnigramTokenizer};
 use std::fmt;
 use std::future::Future;
@@ -263,6 +266,16 @@ impl Engine {
     pub fn embed_text(&self, text: &str) -> Result<Vec<f32>, EngineError> {
         let ids = self.encode(text, true)?;
         self.embed(&ids)
+    }
+
+    /// Matryoshka-truncated int8 embedding for compact on-device storage.
+    pub fn embed_text_int8(&self, text: &str, dims: usize) -> Result<Int8Embedding, EngineError> {
+        if self.kind != ModelKind::EmbeddingGemma {
+            return Err(EngineError::new("model is not gemma-embedding2"));
+        }
+        let ids = self.encode(text, true)?;
+        embed_text_compact(&self.gguf, &self.bytes, &ids, dims)
+            .map_err(|error| EngineError::new(error.to_string()))
     }
 
     pub fn decision(
@@ -554,6 +567,36 @@ impl Model {
 
     pub fn embed_text(&self, text: &str) -> Result<Vec<f32>, JsValue> {
         self.engine.embed_text(text).map_err(js_error)
+    }
+
+    /// Matryoshka-truncated int8 embedding.
+    ///
+    /// Returns `{ data: Int8Array, scale: number, norm: number, dims: number }`.
+    #[wasm_bindgen(js_name = embedTextInt8)]
+    pub fn embed_text_int8(&self, text: &str, dims: u32) -> Result<JsValue, JsValue> {
+        let embedding = self
+            .engine
+            .embed_text_int8(text, dims as usize)
+            .map_err(js_error)?;
+        let object = js_sys::Object::new();
+        let data = js_sys::Int8Array::from(embedding.data.as_slice());
+        js_sys::Reflect::set(&object, &JsValue::from_str("data"), &JsValue::from(data))?;
+        js_sys::Reflect::set(
+            &object,
+            &JsValue::from_str("scale"),
+            &JsValue::from_f64(f64::from(embedding.scale)),
+        )?;
+        js_sys::Reflect::set(
+            &object,
+            &JsValue::from_str("norm"),
+            &JsValue::from_f64(f64::from(embedding.norm)),
+        )?;
+        js_sys::Reflect::set(
+            &object,
+            &JsValue::from_str("dims"),
+            &JsValue::from_f64(embedding.dims as f64),
+        )?;
+        Ok(object.into())
     }
 
     pub fn decision(
