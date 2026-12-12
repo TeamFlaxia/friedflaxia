@@ -17,8 +17,8 @@
 use super::ModelError;
 use super::lora::{LoraModel, LoraModule};
 use crate::gguf::{Gguf, ModelConfig};
-use crate::simd;
 use crate::ops::{rms_norm, rms_norm_batch, rope_neox_partial_inplace, softmax_in_place};
+use crate::simd;
 use crate::tensor::{TensorView, tensor};
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashSet};
@@ -179,50 +179,51 @@ impl DllmConfig {
             return Err(ModelError::Shape("dllm vocab size".into()));
         }
 
-        let (layer_kinds, linear_conv_kernel, linear_k_head_dim, linear_v_head_dim, linear_k_heads, linear_v_heads, rotary_dim) =
-            if qwen35 {
-                let mut kinds = Vec::with_capacity(n_layer);
-                for layer in 0..n_layer {
-                    let key = format!("blk.{layer}.layer_type");
-                    let kind = match config.string(&key)? {
-                        Some("linear") => LayerKind::Linear,
-                        Some("full") | None => LayerKind::Full,
-                        Some(_other) => {
-                            return Err(ModelError::Invalid("unknown dllm layer_type"));
-                        }
-                    };
-                    kinds.push(kind);
-                }
-                let conv = config.u32("linear.conv_kernel_dim")?.unwrap_or(4) as usize;
-                let k_head_dim = config.u32("linear.key_head_dim")?.unwrap_or(128) as usize;
-                let v_head_dim = config.u32("linear.value_head_dim")?.unwrap_or(128) as usize;
-                let k_heads = config.u32("linear.num_key_heads")?.unwrap_or(16) as usize;
-                let v_heads = config.u32("linear.num_value_heads")?.unwrap_or(16) as usize;
-                let partial = config.u32("rope.partial_rotary_factor")?.unwrap_or(1000) as usize;
-                let rotary = ((head_dim * partial / 1000) + 1) & !1;
-                if conv == 0
-                    || conv > 8
-                    || k_head_dim == 0
-                    || v_head_dim == 0
-                    || k_heads == 0
-                    || v_heads == 0
-                    || rotary == 0
-                    || rotary > head_dim
-                {
-                    return Err(ModelError::Shape("dllm linear attention config".into()));
-                }
-                (
-                    kinds,
-                    conv,
-                    k_head_dim,
-                    v_head_dim,
-                    k_heads,
-                    v_heads,
-                    rotary,
-                )
-            } else {
-                (vec![LayerKind::Full; n_layer], 0, 0, 0, 0, 0, head_dim)
-            };
+        let (
+            layer_kinds,
+            linear_conv_kernel,
+            linear_k_head_dim,
+            linear_v_head_dim,
+            linear_k_heads,
+            linear_v_heads,
+            rotary_dim,
+        ) = if qwen35 {
+            let mut kinds = Vec::with_capacity(n_layer);
+            for layer in 0..n_layer {
+                let key = format!("blk.{layer}.layer_type");
+                let kind = match config.string(&key)? {
+                    Some("linear") => LayerKind::Linear,
+                    Some("full") | None => LayerKind::Full,
+                    Some(_other) => {
+                        return Err(ModelError::Invalid("unknown dllm layer_type"));
+                    }
+                };
+                kinds.push(kind);
+            }
+            let conv = config.u32("linear.conv_kernel_dim")?.unwrap_or(4) as usize;
+            let k_head_dim = config.u32("linear.key_head_dim")?.unwrap_or(128) as usize;
+            let v_head_dim = config.u32("linear.value_head_dim")?.unwrap_or(128) as usize;
+            let k_heads = config.u32("linear.num_key_heads")?.unwrap_or(16) as usize;
+            let v_heads = config.u32("linear.num_value_heads")?.unwrap_or(16) as usize;
+            let partial = config.u32("rope.partial_rotary_factor")?.unwrap_or(1000) as usize;
+            let rotary = ((head_dim * partial / 1000) + 1) & !1;
+            if conv == 0
+                || conv > 8
+                || k_head_dim == 0
+                || v_head_dim == 0
+                || k_heads == 0
+                || v_heads == 0
+                || rotary == 0
+                || rotary > head_dim
+            {
+                return Err(ModelError::Shape("dllm linear attention config".into()));
+            }
+            (
+                kinds, conv, k_head_dim, v_head_dim, k_heads, v_heads, rotary,
+            )
+        } else {
+            (vec![LayerKind::Full; n_layer], 0, 0, 0, 0, 0, head_dim)
+        };
 
         Ok(Self {
             n_layer,
@@ -245,7 +246,7 @@ impl DllmConfig {
     }
 
     pub fn has_linear_layers(&self) -> bool {
-        self.layer_kinds.iter().any(|kind| *kind == LayerKind::Linear)
+        self.layer_kinds.contains(&LayerKind::Linear)
     }
 
     pub fn is_linear(&self, layer: usize) -> bool {
@@ -378,7 +379,8 @@ async fn run_backbone(
     lora: Option<&LoraModel>,
 ) -> Result<(DllmConfig, Vec<f32>), ModelError> {
     let config = DllmConfig::from_gguf(gguf)?;
-    let hidden = run_backbone_with_config(gguf, file, &config, tokens, positions, block, lora).await?;
+    let hidden =
+        run_backbone_with_config(gguf, file, &config, tokens, positions, block, lora).await?;
     Ok((config, hidden))
 }
 
@@ -423,55 +425,66 @@ impl<'a> DllmModel<'a> {
     ///
     /// See [`hidden_at`] for validation and masking semantics.
     #[cfg(target_arch = "wasm32")]
-pub async fn hidden_at(
-        &self,
-        tokens: &[u32],
-        block_start: usize,
-        block_end: usize,
-        position: usize,
-    ) -> Result<Vec<f32>, ModelError> { self.hidden_at_impl(tokens, block_start, block_end, position).await }
-
-#[cfg(not(target_arch = "wasm32"))]
-pub fn hidden_at(
-        &self,
-        tokens: &[u32],
-        block_start: usize,
-        block_end: usize,
-        position: usize,
-    ) -> Result<Vec<f32>, ModelError> { block_on(self.hidden_at_impl(tokens, block_start, block_end, position)) }
-
-async fn hidden_at_impl(
+    pub async fn hidden_at(
         &self,
         tokens: &[u32],
         block_start: usize,
         block_end: usize,
         position: usize,
     ) -> Result<Vec<f32>, ModelError> {
-        self.hidden_at_with_lora_impl(tokens, block_start, block_end, position, None).await
+        self.hidden_at_impl(tokens, block_start, block_end, position)
+            .await
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn hidden_at(
+        &self,
+        tokens: &[u32],
+        block_start: usize,
+        block_end: usize,
+        position: usize,
+    ) -> Result<Vec<f32>, ModelError> {
+        block_on(self.hidden_at_impl(tokens, block_start, block_end, position))
+    }
+
+    async fn hidden_at_impl(
+        &self,
+        tokens: &[u32],
+        block_start: usize,
+        block_end: usize,
+        position: usize,
+    ) -> Result<Vec<f32>, ModelError> {
+        self.hidden_at_with_lora_impl(tokens, block_start, block_end, position, None)
+            .await
     }
 
     /// Like [`DllmModel::hidden_at`], with an optional LoRA adapter.
     #[cfg(target_arch = "wasm32")]
-pub async fn hidden_at_with_lora(
+    pub async fn hidden_at_with_lora(
         &self,
         tokens: &[u32],
         block_start: usize,
         block_end: usize,
         position: usize,
         lora: Option<&LoraModel>,
-    ) -> Result<Vec<f32>, ModelError> { self.hidden_at_with_lora_impl(tokens, block_start, block_end, position, lora).await }
+    ) -> Result<Vec<f32>, ModelError> {
+        self.hidden_at_with_lora_impl(tokens, block_start, block_end, position, lora)
+            .await
+    }
 
-#[cfg(not(target_arch = "wasm32"))]
-pub fn hidden_at_with_lora(
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn hidden_at_with_lora(
         &self,
         tokens: &[u32],
         block_start: usize,
         block_end: usize,
         position: usize,
         lora: Option<&LoraModel>,
-    ) -> Result<Vec<f32>, ModelError> { block_on(self.hidden_at_with_lora_impl(tokens, block_start, block_end, position, lora)) }
+    ) -> Result<Vec<f32>, ModelError> {
+        block_on(self.hidden_at_with_lora_impl(tokens, block_start, block_end, position, lora))
+    }
 
-async fn hidden_at_with_lora_impl(
+    async fn hidden_at_with_lora_impl(
         &self,
         tokens: &[u32],
         block_start: usize,
@@ -487,7 +500,8 @@ async fn hidden_at_with_lora_impl(
             &[position],
             (block_start, block_end),
             lora,
-        ).await?;
+        )
+        .await?;
         let width = self.config.n_embd;
         let start = position
             .checked_mul(width)
@@ -644,51 +658,61 @@ impl<'a> DllmSession<'a> {
 
     /// Like [`denoise_step`], but reuses the committed prefix.
     #[cfg(target_arch = "wasm32")]
-pub async fn denoise_step(
+    pub async fn denoise_step(
         &mut self,
         tokens: &[u32],
         positions: &[usize],
         block: (usize, usize),
-    ) -> Result<DenoiseStepOutput, ModelError> { self.denoise_step_impl(tokens, positions, block).await }
+    ) -> Result<DenoiseStepOutput, ModelError> {
+        self.denoise_step_impl(tokens, positions, block).await
+    }
 
-#[cfg(not(target_arch = "wasm32"))]
-pub fn denoise_step(
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn denoise_step(
         &mut self,
         tokens: &[u32],
         positions: &[usize],
         block: (usize, usize),
-    ) -> Result<DenoiseStepOutput, ModelError> { block_on(self.denoise_step_impl(tokens, positions, block)) }
+    ) -> Result<DenoiseStepOutput, ModelError> {
+        block_on(self.denoise_step_impl(tokens, positions, block))
+    }
 
-async fn denoise_step_impl(
+    async fn denoise_step_impl(
         &mut self,
         tokens: &[u32],
         positions: &[usize],
         block: (usize, usize),
     ) -> Result<DenoiseStepOutput, ModelError> {
         let lora = self.bound_lora;
-        self.denoise_step_with_lora_impl(tokens, positions, block, lora).await
+        self.denoise_step_with_lora_impl(tokens, positions, block, lora)
+            .await
     }
 
     /// Like [`denoise_step_with_lora`], but reuses the committed prefix.
     #[cfg(target_arch = "wasm32")]
-pub async fn denoise_step_with_lora(
+    pub async fn denoise_step_with_lora(
         &mut self,
         tokens: &[u32],
         positions: &[usize],
         block: (usize, usize),
         lora: Option<&LoraModel>,
-    ) -> Result<DenoiseStepOutput, ModelError> { self.denoise_step_with_lora_impl(tokens, positions, block, lora).await }
+    ) -> Result<DenoiseStepOutput, ModelError> {
+        self.denoise_step_with_lora_impl(tokens, positions, block, lora)
+            .await
+    }
 
-#[cfg(not(target_arch = "wasm32"))]
-pub fn denoise_step_with_lora(
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn denoise_step_with_lora(
         &mut self,
         tokens: &[u32],
         positions: &[usize],
         block: (usize, usize),
         lora: Option<&LoraModel>,
-    ) -> Result<DenoiseStepOutput, ModelError> { block_on(self.denoise_step_with_lora_impl(tokens, positions, block, lora)) }
+    ) -> Result<DenoiseStepOutput, ModelError> {
+        block_on(self.denoise_step_with_lora_impl(tokens, positions, block, lora))
+    }
 
-async fn denoise_step_with_lora_impl(
+    async fn denoise_step_with_lora_impl(
         &mut self,
         tokens: &[u32],
         positions: &[usize],
@@ -706,13 +730,20 @@ async fn denoise_step_with_lora_impl(
             lora,
             &self.cache,
             prefix,
-        ).await?;
+        )
+        .await?;
         let score_positions: Vec<usize> = if self.config.has_linear_layers() {
             positions.iter().map(|p| p.saturating_sub(1)).collect()
         } else {
             positions.to_vec()
         };
-        let logits = projected_logits(self.gguf, self.file, &self.config, &rows.hidden, &score_positions)?;
+        let logits = projected_logits(
+            self.gguf,
+            self.file,
+            &self.config,
+            &rows.hidden,
+            &score_positions,
+        )?;
         let confidence = logits
             .chunks_exact(self.config.vocab_size)
             .map(|row| {
@@ -732,24 +763,29 @@ async fn denoise_step_with_lora_impl(
 
     /// Like [`denoise_topk`], but reuses the committed prefix.
     #[cfg(target_arch = "wasm32")]
-pub async fn denoise_topk(
+    pub async fn denoise_topk(
         &mut self,
         tokens: &[u32],
         positions: &[usize],
         block: (usize, usize),
         top_k: usize,
-    ) -> Result<DenoiseTopKOutput, ModelError> { self.denoise_topk_impl(tokens, positions, block, top_k).await }
+    ) -> Result<DenoiseTopKOutput, ModelError> {
+        self.denoise_topk_impl(tokens, positions, block, top_k)
+            .await
+    }
 
-#[cfg(not(target_arch = "wasm32"))]
-pub fn denoise_topk(
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn denoise_topk(
         &mut self,
         tokens: &[u32],
         positions: &[usize],
         block: (usize, usize),
         top_k: usize,
-    ) -> Result<DenoiseTopKOutput, ModelError> { block_on(self.denoise_topk_impl(tokens, positions, block, top_k)) }
+    ) -> Result<DenoiseTopKOutput, ModelError> {
+        block_on(self.denoise_topk_impl(tokens, positions, block, top_k))
+    }
 
-async fn denoise_topk_impl(
+    async fn denoise_topk_impl(
         &mut self,
         tokens: &[u32],
         positions: &[usize],
@@ -757,32 +793,38 @@ async fn denoise_topk_impl(
         top_k: usize,
     ) -> Result<DenoiseTopKOutput, ModelError> {
         let lora = self.bound_lora;
-        self.denoise_topk_with_lora_impl(tokens, positions, block, top_k, lora).await
+        self.denoise_topk_with_lora_impl(tokens, positions, block, top_k, lora)
+            .await
     }
 
     /// Like [`denoise_topk_with_lora`], but reuses the committed prefix.
     #[allow(clippy::too_many_arguments)]
     #[cfg(target_arch = "wasm32")]
-pub async fn denoise_topk_with_lora(
+    pub async fn denoise_topk_with_lora(
         &mut self,
         tokens: &[u32],
         positions: &[usize],
         block: (usize, usize),
         top_k: usize,
         lora: Option<&LoraModel>,
-    ) -> Result<DenoiseTopKOutput, ModelError> { self.denoise_topk_with_lora_impl(tokens, positions, block, top_k, lora).await }
+    ) -> Result<DenoiseTopKOutput, ModelError> {
+        self.denoise_topk_with_lora_impl(tokens, positions, block, top_k, lora)
+            .await
+    }
 
-#[cfg(not(target_arch = "wasm32"))]
-pub fn denoise_topk_with_lora(
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn denoise_topk_with_lora(
         &mut self,
         tokens: &[u32],
         positions: &[usize],
         block: (usize, usize),
         top_k: usize,
         lora: Option<&LoraModel>,
-    ) -> Result<DenoiseTopKOutput, ModelError> { block_on(self.denoise_topk_with_lora_impl(tokens, positions, block, top_k, lora)) }
+    ) -> Result<DenoiseTopKOutput, ModelError> {
+        block_on(self.denoise_topk_with_lora_impl(tokens, positions, block, top_k, lora))
+    }
 
-async fn denoise_topk_with_lora_impl(
+    async fn denoise_topk_with_lora_impl(
         &mut self,
         tokens: &[u32],
         positions: &[usize],
@@ -798,26 +840,31 @@ async fn denoise_topk_with_lora_impl(
     /// [`DllmSession::denoise_topk_with_lora`] with per-stage timings.
     #[allow(clippy::too_many_arguments)]
     #[cfg(target_arch = "wasm32")]
-pub async fn denoise_topk_with_lora_timed(
+    pub async fn denoise_topk_with_lora_timed(
         &mut self,
         tokens: &[u32],
         positions: &[usize],
         block: (usize, usize),
         top_k: usize,
         lora: Option<&LoraModel>,
-    ) -> Result<(DenoiseTopKOutput, DenoiseTimings), ModelError> { self.denoise_topk_with_lora_timed_impl(tokens, positions, block, top_k, lora).await }
+    ) -> Result<(DenoiseTopKOutput, DenoiseTimings), ModelError> {
+        self.denoise_topk_with_lora_timed_impl(tokens, positions, block, top_k, lora)
+            .await
+    }
 
-#[cfg(not(target_arch = "wasm32"))]
-pub fn denoise_topk_with_lora_timed(
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn denoise_topk_with_lora_timed(
         &mut self,
         tokens: &[u32],
         positions: &[usize],
         block: (usize, usize),
         top_k: usize,
         lora: Option<&LoraModel>,
-    ) -> Result<(DenoiseTopKOutput, DenoiseTimings), ModelError> { block_on(self.denoise_topk_with_lora_timed_impl(tokens, positions, block, top_k, lora)) }
+    ) -> Result<(DenoiseTopKOutput, DenoiseTimings), ModelError> {
+        block_on(self.denoise_topk_with_lora_timed_impl(tokens, positions, block, top_k, lora))
+    }
 
-async fn denoise_topk_with_lora_timed_impl(
+    async fn denoise_topk_with_lora_timed_impl(
         &mut self,
         tokens: &[u32],
         positions: &[usize],
@@ -840,7 +887,8 @@ async fn denoise_topk_with_lora_timed_impl(
             lora,
             &self.cache,
             prefix,
-        ).await?;
+        )
+        .await?;
         let forward_ms = now_ms() - forward_started;
         let score_positions: Vec<usize> = if self.config.has_linear_layers() {
             positions.iter().map(|p| p.saturating_sub(1)).collect()
@@ -958,7 +1006,9 @@ pub async fn hidden_at(
     block_start: usize,
     block_end: usize,
     position: usize,
-) -> Result<Vec<f32>, ModelError> { hidden_at_impl(gguf, file, tokens, block_start, block_end, position).await }
+) -> Result<Vec<f32>, ModelError> {
+    hidden_at_impl(gguf, file, tokens, block_start, block_end, position).await
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn hidden_at(
@@ -968,7 +1018,16 @@ pub fn hidden_at(
     block_start: usize,
     block_end: usize,
     position: usize,
-) -> Result<Vec<f32>, ModelError> { block_on(hidden_at_impl(gguf, file, tokens, block_start, block_end, position)) }
+) -> Result<Vec<f32>, ModelError> {
+    block_on(hidden_at_impl(
+        gguf,
+        file,
+        tokens,
+        block_start,
+        block_end,
+        position,
+    ))
+}
 
 async fn hidden_at_impl(
     gguf: &Gguf,
@@ -991,7 +1050,9 @@ pub async fn hidden_at_with_lora(
     block_end: usize,
     position: usize,
     lora: Option<&LoraModel>,
-) -> Result<Vec<f32>, ModelError> { hidden_at_with_lora_impl(gguf, file, tokens, block_start, block_end, position, lora).await }
+) -> Result<Vec<f32>, ModelError> {
+    hidden_at_with_lora_impl(gguf, file, tokens, block_start, block_end, position, lora).await
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn hidden_at_with_lora(
@@ -1002,7 +1063,17 @@ pub fn hidden_at_with_lora(
     block_end: usize,
     position: usize,
     lora: Option<&LoraModel>,
-) -> Result<Vec<f32>, ModelError> { block_on(hidden_at_with_lora_impl(gguf, file, tokens, block_start, block_end, position, lora)) }
+) -> Result<Vec<f32>, ModelError> {
+    block_on(hidden_at_with_lora_impl(
+        gguf,
+        file,
+        tokens,
+        block_start,
+        block_end,
+        position,
+        lora,
+    ))
+}
 
 async fn hidden_at_with_lora_impl(
     gguf: &Gguf,
@@ -1026,7 +1097,9 @@ pub async fn denoise_step(
     tokens: &[u32],
     positions: &[usize],
     block: (usize, usize),
-) -> Result<DenoiseStepOutput, ModelError> { denoise_step_impl(gguf, file, tokens, positions, block).await }
+) -> Result<DenoiseStepOutput, ModelError> {
+    denoise_step_impl(gguf, file, tokens, positions, block).await
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn denoise_step(
@@ -1035,7 +1108,9 @@ pub fn denoise_step(
     tokens: &[u32],
     positions: &[usize],
     block: (usize, usize),
-) -> Result<DenoiseStepOutput, ModelError> { block_on(denoise_step_impl(gguf, file, tokens, positions, block)) }
+) -> Result<DenoiseStepOutput, ModelError> {
+    block_on(denoise_step_impl(gguf, file, tokens, positions, block))
+}
 
 async fn denoise_step_impl(
     gguf: &Gguf,
@@ -1056,7 +1131,9 @@ pub async fn denoise_step_with_lora(
     positions: &[usize],
     block: (usize, usize),
     lora: Option<&LoraModel>,
-) -> Result<DenoiseStepOutput, ModelError> { denoise_step_with_lora_impl(gguf, file, tokens, positions, block, lora).await }
+) -> Result<DenoiseStepOutput, ModelError> {
+    denoise_step_with_lora_impl(gguf, file, tokens, positions, block, lora).await
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn denoise_step_with_lora(
@@ -1066,7 +1143,11 @@ pub fn denoise_step_with_lora(
     positions: &[usize],
     block: (usize, usize),
     lora: Option<&LoraModel>,
-) -> Result<DenoiseStepOutput, ModelError> { block_on(denoise_step_with_lora_impl(gguf, file, tokens, positions, block, lora)) }
+) -> Result<DenoiseStepOutput, ModelError> {
+    block_on(denoise_step_with_lora_impl(
+        gguf, file, tokens, positions, block, lora,
+    ))
+}
 
 async fn denoise_step_with_lora_impl(
     gguf: &Gguf,
@@ -1112,7 +1193,9 @@ pub async fn denoise_topk(
     positions: &[usize],
     block: (usize, usize),
     top_k: usize,
-) -> Result<DenoiseTopKOutput, ModelError> { denoise_topk_impl(gguf, file, tokens, positions, block, top_k).await }
+) -> Result<DenoiseTopKOutput, ModelError> {
+    denoise_topk_impl(gguf, file, tokens, positions, block, top_k).await
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn denoise_topk(
@@ -1122,7 +1205,11 @@ pub fn denoise_topk(
     positions: &[usize],
     block: (usize, usize),
     top_k: usize,
-) -> Result<DenoiseTopKOutput, ModelError> { block_on(denoise_topk_impl(gguf, file, tokens, positions, block, top_k)) }
+) -> Result<DenoiseTopKOutput, ModelError> {
+    block_on(denoise_topk_impl(
+        gguf, file, tokens, positions, block, top_k,
+    ))
+}
 
 async fn denoise_topk_impl(
     gguf: &Gguf,
@@ -1146,7 +1233,9 @@ pub async fn denoise_topk_with_lora(
     block: (usize, usize),
     top_k: usize,
     lora: Option<&LoraModel>,
-) -> Result<DenoiseTopKOutput, ModelError> { denoise_topk_with_lora_impl(gguf, file, tokens, positions, block, top_k, lora).await }
+) -> Result<DenoiseTopKOutput, ModelError> {
+    denoise_topk_with_lora_impl(gguf, file, tokens, positions, block, top_k, lora).await
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn denoise_topk_with_lora(
@@ -1157,7 +1246,11 @@ pub fn denoise_topk_with_lora(
     block: (usize, usize),
     top_k: usize,
     lora: Option<&LoraModel>,
-) -> Result<DenoiseTopKOutput, ModelError> { block_on(denoise_topk_with_lora_impl(gguf, file, tokens, positions, block, top_k, lora)) }
+) -> Result<DenoiseTopKOutput, ModelError> {
+    block_on(denoise_topk_with_lora_impl(
+        gguf, file, tokens, positions, block, top_k, lora,
+    ))
+}
 
 async fn denoise_topk_with_lora_impl(
     gguf: &Gguf,
@@ -1168,7 +1261,8 @@ async fn denoise_topk_with_lora_impl(
     top_k: usize,
     lora: Option<&LoraModel>,
 ) -> Result<DenoiseTopKOutput, ModelError> {
-    denoise_topk_with_lora_timed_impl(gguf, file, tokens, positions, block, top_k, lora).await
+    denoise_topk_with_lora_timed_impl(gguf, file, tokens, positions, block, top_k, lora)
+        .await
         .map(|(output, _)| output)
 }
 
@@ -1183,7 +1277,9 @@ pub async fn denoise_topk_with_lora_timed(
     block: (usize, usize),
     top_k: usize,
     lora: Option<&LoraModel>,
-) -> Result<(DenoiseTopKOutput, DenoiseTimings), ModelError> { denoise_topk_with_lora_timed_impl(gguf, file, tokens, positions, block, top_k, lora).await }
+) -> Result<(DenoiseTopKOutput, DenoiseTimings), ModelError> {
+    denoise_topk_with_lora_timed_impl(gguf, file, tokens, positions, block, top_k, lora).await
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn denoise_topk_with_lora_timed(
@@ -1194,7 +1290,11 @@ pub fn denoise_topk_with_lora_timed(
     block: (usize, usize),
     top_k: usize,
     lora: Option<&LoraModel>,
-) -> Result<(DenoiseTopKOutput, DenoiseTimings), ModelError> { block_on(denoise_topk_with_lora_timed_impl(gguf, file, tokens, positions, block, top_k, lora)) }
+) -> Result<(DenoiseTopKOutput, DenoiseTimings), ModelError> {
+    block_on(denoise_topk_with_lora_timed_impl(
+        gguf, file, tokens, positions, block, top_k, lora,
+    ))
+}
 
 async fn denoise_topk_with_lora_timed_impl(
     gguf: &Gguf,
@@ -1247,9 +1347,15 @@ pub async fn denoise_topk_with_session_cache_timed(
     top_k: usize,
     lora: Option<&LoraModel>,
     cache: &mut Option<PrefixCache>,
-) -> Result<(DenoiseTopKOutput, DenoiseTimings), ModelError> { denoise_topk_with_session_cache_timed_impl(gguf, file, tokens, positions, block, top_k, lora, cache).await }
+) -> Result<(DenoiseTopKOutput, DenoiseTimings), ModelError> {
+    denoise_topk_with_session_cache_timed_impl(
+        gguf, file, tokens, positions, block, top_k, lora, cache,
+    )
+    .await
+}
 
 #[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
 pub fn denoise_topk_with_session_cache_timed(
     gguf: &Gguf,
     file: &[u8],
@@ -1259,8 +1365,13 @@ pub fn denoise_topk_with_session_cache_timed(
     top_k: usize,
     lora: Option<&LoraModel>,
     cache: &mut Option<PrefixCache>,
-) -> Result<(DenoiseTopKOutput, DenoiseTimings), ModelError> { block_on(denoise_topk_with_session_cache_timed_impl(gguf, file, tokens, positions, block, top_k, lora, cache)) }
+) -> Result<(DenoiseTopKOutput, DenoiseTimings), ModelError> {
+    block_on(denoise_topk_with_session_cache_timed_impl(
+        gguf, file, tokens, positions, block, top_k, lora, cache,
+    ))
+}
 
+#[allow(clippy::too_many_arguments)]
 async fn denoise_topk_with_session_cache_timed_impl(
     gguf: &Gguf,
     file: &[u8],
@@ -1421,7 +1532,9 @@ async fn projected_topk_streaming(
     let vocab_size = config.vocab_size;
     let k = top_k.min(vocab_size);
     // T3: GPU-resident logits + GPU top-k; CPU streaming kept as a fallback.
-    if let Some(done) = projected_topk_streaming_gpu(config, output, &normed, positions, k, vocab_size).await {
+    if let Some(done) =
+        projected_topk_streaming_gpu(config, output, &normed, positions, k, vocab_size).await
+    {
         return Ok(done);
     }
     let mut stats: Vec<StreamStats> = (0..positions.len()).map(|_| StreamStats::new(k)).collect();
@@ -1563,8 +1676,10 @@ async fn projected_topk_streaming_gpu(
         let started = now_ms();
         let logits_handle = crate::gpu::handle_new(tokens * vocab_size * 4)?;
         let src_handle = crate::gpu::handle_new(tokens * width * 4)?;
-        let ok = crate::gpu::upload_handle(normed.as_ptr() as usize, tokens * width * 4, src_handle);
-        if !ok || !crate::gpu::matmul_into(output, src_handle, tokens, logits_handle, vocab_size, 0) {
+        let ok =
+            crate::gpu::upload_handle(normed.as_ptr() as usize, tokens * width * 4, src_handle);
+        if !ok || !crate::gpu::matmul_into(output, src_handle, tokens, logits_handle, vocab_size, 0)
+        {
             crate::gpu::handle_release(logits_handle);
             crate::gpu::handle_release(src_handle);
             return None;
@@ -1574,7 +1689,16 @@ async fn projected_topk_streaming_gpu(
         let mut ids = vec![0u32; tokens * 8];
         let mut scores = vec![0.0f32; tokens * 8];
         let mut stats = vec![0.0f32; tokens * 2];
-        let ok = crate::gpu::topk(logits_handle, vocab_size, tokens, k, &mut ids, &mut scores, &mut stats).await;
+        let ok = crate::gpu::topk(
+            logits_handle,
+            vocab_size,
+            tokens,
+            k,
+            &mut ids,
+            &mut scores,
+            &mut stats,
+        )
+        .await;
         crate::gpu::handle_release(logits_handle);
         crate::gpu::handle_release(src_handle);
         if !ok {
@@ -1591,15 +1715,31 @@ async fn projected_topk_streaming_gpu(
             for j in 0..k {
                 let score = scores[t * 8 + j];
                 token_ids.push(ids[t * 8 + j]);
-                probabilities.push(if sum > 0.0 { (score - max).exp() / sum } else { 0.0 });
+                probabilities.push(if sum > 0.0 {
+                    (score - max).exp() / sum
+                } else {
+                    0.0
+                });
             }
         }
-        return Some((DenoiseTopKOutput {
-            positions: positions.to_vec(), token_ids, probabilities, confidence, vocab_size, top_k: k,
-        }, logits_ms, topk_ms));
+        return Some((
+            DenoiseTopKOutput {
+                positions: positions.to_vec(),
+                token_ids,
+                probabilities,
+                confidence,
+                vocab_size,
+                top_k: k,
+            },
+            logits_ms,
+            topk_ms,
+        ));
     }
     #[cfg(not(target_arch = "wasm32"))]
-    { let _ = (config, output, normed, positions, k, vocab_size); None }
+    {
+        let _ = (config, output, normed, positions, k, vocab_size);
+        None
+    }
 }
 
 fn score_from_value(value: f32) -> f32 {
@@ -1810,8 +1950,8 @@ fn load_linear_layer_tensors<'a>(
     let name = format!("blk.{layer}");
     let la = format!("{name}.linear_attn");
     let width = config.n_embd;
-    let conv_dim =
-        config.linear_k_heads * config.linear_k_head_dim * 2 + config.linear_v_heads * config.linear_v_head_dim;
+    let conv_dim = config.linear_k_heads * config.linear_k_head_dim * 2
+        + config.linear_v_heads * config.linear_v_head_dim;
     let value_dim = config.linear_v_heads * config.linear_v_head_dim;
     let conv = tensor(gguf, file, &format!("{la}.conv1d.weight"))?.vec()?;
     let w_qkv = tensor(gguf, file, &format!("{la}.in_proj_qkv.weight"))?;
@@ -1881,11 +2021,7 @@ fn l2norm_into(x: &[f32], out: &mut [f32]) {
 }
 
 fn softplus(x: f32) -> f32 {
-    if x > 20.0 {
-        x
-    } else {
-        (1.0 + x.exp()).ln()
-    }
+    if x > 20.0 { x } else { (1.0 + x.exp()).ln() }
 }
 
 /// Causal GatedDeltaNet layer (Qwen3.5 zero-shot prototype: rev_gate = 0).
@@ -1916,6 +2052,7 @@ async fn gdn_forward(
 /// fallible work succeeds. Rows after `capture_at` are still evaluated (the
 /// active block needs them) but never influence the returned snapshot.
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(target_arch = "wasm32"), allow(unused_variables))]
 async fn gdn_forward_cached(
     config: &DllmConfig,
     layer: &LinearLayerTensors<'_>,
@@ -1965,7 +2102,10 @@ async fn gdn_forward_cached(
     let mut captured: Option<GdnState> = None;
     if let Some(init) = init {
         if init.conv.len() != history.len() || init.state.len() != state.len() {
-            return Err(ModelError::Shape(format!("{} linear cache shape", layer.name)));
+            return Err(ModelError::Shape(format!(
+                "{} linear cache shape",
+                layer.name
+            )));
         }
         history.copy_from_slice(&init.conv);
         state.copy_from_slice(&init.state);
@@ -2037,7 +2177,8 @@ async fn gdn_forward_cached(
                         &conved[row + q_len + h * kdim..row + q_len + (h + 1) * kdim],
                     );
                     v_gpu[vd..vd + vdim].copy_from_slice(
-                        &conved[row + q_len + q_len + h * vdim..row + q_len + q_len + (h + 1) * vdim],
+                        &conved
+                            [row + q_len + q_len + h * vdim..row + q_len + q_len + (h + 1) * vdim],
                     );
                     g_gpu[t * v_heads + h] = -(layer.a_log[h].exp())
                         * softplus(a_raw[t * v_heads + h] + layer.dt_bias[h]);
@@ -2109,7 +2250,10 @@ async fn gdn_forward_cached(
                 h * k_heads / v_heads
             };
             l2norm_into(&row[kh * kdim..(kh + 1) * kdim], &mut q_norm);
-            l2norm_into(&row[q_len + kh * kdim..q_len + (kh + 1) * kdim], &mut k_norm);
+            l2norm_into(
+                &row[q_len + kh * kdim..q_len + (kh + 1) * kdim],
+                &mut k_norm,
+            );
             let v = &row[q_len + q_len + h * vdim..q_len + q_len + (h + 1) * vdim];
             let beta = 1.0 / (1.0 + (-beta_raw[t * v_heads + h]).exp());
             let g = -(layer.a_log[h].exp()) * softplus(a_raw[t * v_heads + h] + layer.dt_bias[h]);
@@ -2568,7 +2712,12 @@ async fn forward_hidden(
         }
         let tensors = load_layer_tensors(gguf, file, config, layer)?;
         let normed = rms_norm_batch(&hidden, n, width, Some(&tensors.attn_norm), config.eps);
-        let Qkv { mut q, mut k, v, gate } = project_qkv(&tensors, config, &normed, n, lora).await?;
+        let Qkv {
+            mut q,
+            mut k,
+            v,
+            gate,
+        } = project_qkv(&tensors, config, &normed, n, lora).await?;
         normalize_and_rope_qk(config, &tensors, &mut q, &mut k, 0, n);
         attention_round(
             config,
@@ -2584,7 +2733,16 @@ async fn forward_hidden(
             &mut concat,
             &mut scores,
         );
-        apply_attention_output(&tensors, config, &concat, gate.as_deref(), n, &mut hidden, lora).await?;
+        apply_attention_output(
+            &tensors,
+            config,
+            &concat,
+            gate.as_deref(),
+            n,
+            &mut hidden,
+            lora,
+        )
+        .await?;
         apply_ffn(&tensors, config, &mut hidden, n, &mut activated, lora).await?;
     }
 
@@ -2678,7 +2836,8 @@ async fn forward_hidden_cached(
                 prefix,
                 Some(block.0),
                 init,
-            ).await?;
+            )
+            .await?;
             let ffn_started = now_ms();
             profile.linear_ms += ffn_started - stage_started;
             apply_linear_ffn(config, &tensors, &mut hidden[prefix * width..], batch).await?;
@@ -2694,7 +2853,12 @@ async fn forward_hidden_cached(
             Some(&tensors.attn_norm),
             config.eps,
         );
-        let Qkv { mut q, mut k, v, gate } = project_qkv(&tensors, config, &normed, batch, lora).await?;
+        let Qkv {
+            mut q,
+            mut k,
+            v,
+            gate,
+        } = project_qkv(&tensors, config, &normed, batch, lora).await?;
         normalize_and_rope_qk(config, &tensors, &mut q, &mut k, prefix, rows);
         fresh_k[layer].copy_from_slice(&k[..rows * kv_dim]);
         fresh_v[layer].copy_from_slice(&v[..rows * kv_dim]);
@@ -2720,7 +2884,8 @@ async fn forward_hidden_cached(
             batch,
             &mut hidden[prefix * width..],
             lora,
-        ).await?;
+        )
+        .await?;
         let ffn_started = now_ms();
         profile.full_attention_ms += ffn_started - stage_started;
         apply_ffn(
@@ -2730,7 +2895,8 @@ async fn forward_hidden_cached(
             batch,
             &mut activated,
             lora,
-        ).await?;
+        )
+        .await?;
         profile.ffn_ms += now_ms() - ffn_started;
     }
     hidden.truncate(n * width);
@@ -2971,15 +3137,47 @@ mod tests {
         put_kv_u32(&mut metadata, "qwen3.5-dllm.feed_forward_length", FF as u32);
         put_kv_u32(&mut metadata, "qwen3.5-dllm.attention.head_count", 2);
         put_kv_u32(&mut metadata, "qwen3.5-dllm.attention.head_count_kv", 1);
-        put_kv_u32(&mut metadata, "qwen3.5-dllm.attention.key_length", HEAD_DIM as u32);
-        put_kv_f32(&mut metadata, "qwen3.5-dllm.attention.layer_norm_rms_epsilon", 1e-6);
+        put_kv_u32(
+            &mut metadata,
+            "qwen3.5-dllm.attention.key_length",
+            HEAD_DIM as u32,
+        );
+        put_kv_f32(
+            &mut metadata,
+            "qwen3.5-dllm.attention.layer_norm_rms_epsilon",
+            1e-6,
+        );
         put_kv_f32(&mut metadata, "qwen3.5-dllm.rope.freq_base", 10_000.0);
-        put_kv_u32(&mut metadata, "qwen3.5-dllm.rope.partial_rotary_factor", 1000);
-        put_kv_u32(&mut metadata, "qwen3.5-dllm.linear.conv_kernel_dim", KERNEL as u32);
-        put_kv_u32(&mut metadata, "qwen3.5-dllm.linear.key_head_dim", K_HEAD_DIM as u32);
-        put_kv_u32(&mut metadata, "qwen3.5-dllm.linear.value_head_dim", V_HEAD_DIM as u32);
-        put_kv_u32(&mut metadata, "qwen3.5-dllm.linear.num_key_heads", K_HEADS as u32);
-        put_kv_u32(&mut metadata, "qwen3.5-dllm.linear.num_value_heads", V_HEADS as u32);
+        put_kv_u32(
+            &mut metadata,
+            "qwen3.5-dllm.rope.partial_rotary_factor",
+            1000,
+        );
+        put_kv_u32(
+            &mut metadata,
+            "qwen3.5-dllm.linear.conv_kernel_dim",
+            KERNEL as u32,
+        );
+        put_kv_u32(
+            &mut metadata,
+            "qwen3.5-dllm.linear.key_head_dim",
+            K_HEAD_DIM as u32,
+        );
+        put_kv_u32(
+            &mut metadata,
+            "qwen3.5-dllm.linear.value_head_dim",
+            V_HEAD_DIM as u32,
+        );
+        put_kv_u32(
+            &mut metadata,
+            "qwen3.5-dllm.linear.num_key_heads",
+            K_HEADS as u32,
+        );
+        put_kv_u32(
+            &mut metadata,
+            "qwen3.5-dllm.linear.num_value_heads",
+            V_HEADS as u32,
+        );
         put_kv_string(&mut metadata, "qwen3.5-dllm.blk.0.layer_type", "linear");
         put_kv_string(&mut metadata, "qwen3.5-dllm.blk.1.layer_type", "full");
         put_kv_string(&mut metadata, "qwen3.5-dllm.blk.2.layer_type", "linear");
@@ -2995,16 +3193,49 @@ mod tests {
             let seed = 100 * (layer as u64 + 1);
             if layer == 1 {
                 specs.push(vector(&format!("{p}.attn_norm.weight"), WIDTH, seed));
-                specs.push(matrix(&format!("{p}.attn_q.weight"), WIDTH, Q_DIM, seed + 1));
-                specs.push(matrix(&format!("{p}.attn_k.weight"), WIDTH, KV_DIM, seed + 2));
-                specs.push(matrix(&format!("{p}.attn_v.weight"), WIDTH, KV_DIM, seed + 3));
-                specs.push(matrix(&format!("{p}.attn_output.weight"), Q_DIM, WIDTH, seed + 4));
-                specs.push(vector(&format!("{p}.attn_q_norm.weight"), HEAD_DIM, seed + 5));
-                specs.push(vector(&format!("{p}.attn_k_norm.weight"), HEAD_DIM, seed + 6));
+                specs.push(matrix(
+                    &format!("{p}.attn_q.weight"),
+                    WIDTH,
+                    Q_DIM,
+                    seed + 1,
+                ));
+                specs.push(matrix(
+                    &format!("{p}.attn_k.weight"),
+                    WIDTH,
+                    KV_DIM,
+                    seed + 2,
+                ));
+                specs.push(matrix(
+                    &format!("{p}.attn_v.weight"),
+                    WIDTH,
+                    KV_DIM,
+                    seed + 3,
+                ));
+                specs.push(matrix(
+                    &format!("{p}.attn_output.weight"),
+                    Q_DIM,
+                    WIDTH,
+                    seed + 4,
+                ));
+                specs.push(vector(
+                    &format!("{p}.attn_q_norm.weight"),
+                    HEAD_DIM,
+                    seed + 5,
+                ));
+                specs.push(vector(
+                    &format!("{p}.attn_k_norm.weight"),
+                    HEAD_DIM,
+                    seed + 6,
+                ));
                 specs.push(vector(&format!("{p}.ffn_norm.weight"), WIDTH, seed + 7));
                 specs.push(matrix(&format!("{p}.ffn_gate.weight"), WIDTH, FF, seed + 8));
                 specs.push(matrix(&format!("{p}.ffn_up.weight"), WIDTH, FF, seed + 9));
-                specs.push(matrix(&format!("{p}.ffn_down.weight"), FF, WIDTH, seed + 10));
+                specs.push(matrix(
+                    &format!("{p}.ffn_down.weight"),
+                    FF,
+                    WIDTH,
+                    seed + 10,
+                ));
             } else {
                 let la = format!("{p}.linear_attn");
                 specs.push(vector(&format!("{p}.attn_norm.weight"), WIDTH, seed));
@@ -3013,18 +3244,53 @@ mod tests {
                     dims: vec![QKV_DIM as u64, KERNEL as u64],
                     values: pseudo_weights(QKV_DIM * KERNEL, seed + 1),
                 });
-                specs.push(matrix(&format!("{la}.in_proj_qkv.weight"), WIDTH, QKV_DIM, seed + 2));
-                specs.push(matrix(&format!("{la}.in_proj_z.weight"), WIDTH, VALUE_DIM, seed + 3));
-                specs.push(matrix(&format!("{la}.in_proj_a.weight"), WIDTH, V_HEADS, seed + 4));
-                specs.push(matrix(&format!("{la}.in_proj_b.weight"), WIDTH, V_HEADS, seed + 5));
+                specs.push(matrix(
+                    &format!("{la}.in_proj_qkv.weight"),
+                    WIDTH,
+                    QKV_DIM,
+                    seed + 2,
+                ));
+                specs.push(matrix(
+                    &format!("{la}.in_proj_z.weight"),
+                    WIDTH,
+                    VALUE_DIM,
+                    seed + 3,
+                ));
+                specs.push(matrix(
+                    &format!("{la}.in_proj_a.weight"),
+                    WIDTH,
+                    V_HEADS,
+                    seed + 4,
+                ));
+                specs.push(matrix(
+                    &format!("{la}.in_proj_b.weight"),
+                    WIDTH,
+                    V_HEADS,
+                    seed + 5,
+                ));
                 specs.push(vector(&format!("{la}.A_log"), V_HEADS, seed + 6));
                 specs.push(vector(&format!("{la}.dt_bias"), V_HEADS, seed + 7));
                 specs.push(vector(&format!("{la}.norm.weight"), V_HEAD_DIM, seed + 8));
-                specs.push(matrix(&format!("{la}.out_proj.weight"), VALUE_DIM, WIDTH, seed + 9));
+                specs.push(matrix(
+                    &format!("{la}.out_proj.weight"),
+                    VALUE_DIM,
+                    WIDTH,
+                    seed + 9,
+                ));
                 specs.push(vector(&format!("{p}.ffn_norm.weight"), WIDTH, seed + 10));
-                specs.push(matrix(&format!("{p}.ffn_gate.weight"), WIDTH, FF, seed + 11));
+                specs.push(matrix(
+                    &format!("{p}.ffn_gate.weight"),
+                    WIDTH,
+                    FF,
+                    seed + 11,
+                ));
                 specs.push(matrix(&format!("{p}.ffn_up.weight"), WIDTH, FF, seed + 12));
-                specs.push(matrix(&format!("{p}.ffn_down.weight"), FF, WIDTH, seed + 13));
+                specs.push(matrix(
+                    &format!("{p}.ffn_down.weight"),
+                    FF,
+                    WIDTH,
+                    seed + 13,
+                ));
             }
         }
         write_gguf(specs, metadata, metadata_count)
@@ -3075,9 +3341,7 @@ mod tests {
         // session recomputes from zero and still matches the oracle.
         let mut changed = tokens;
         changed[0] = 4;
-        let cached = session
-            .denoise_step(&changed, &positions, block)
-            .unwrap();
+        let cached = session.denoise_step(&changed, &positions, block).unwrap();
         let oracle = denoise_step(&gguf, &bytes, &changed, &positions, block).unwrap();
         assert_close(&cached.logits, &oracle.logits);
 
