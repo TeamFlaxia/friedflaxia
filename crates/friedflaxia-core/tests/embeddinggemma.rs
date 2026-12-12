@@ -1,5 +1,7 @@
 use friedflaxia_core::gguf::{Gguf, ParseOptions};
-use friedflaxia_core::models::embeddinggemma::embed_text;
+use friedflaxia_core::models::embeddinggemma::{embed_text, embed_text_compact};
+use friedflaxia_core::ops::matryoshka_truncate;
+use friedflaxia_core::quant::dequantize_int8;
 use std::env;
 use std::fs;
 
@@ -53,6 +55,50 @@ fn embeddinggemma_matches_onnx_golden() {
         max_abs < 0.05,
         "max absolute difference {max_abs} is too high (cosine {cosine})"
     );
+}
+
+#[test]
+#[ignore = "requires FRIEDFLAXIA_EMBED_GEMMA_GGUF pointing at embeddinggemma-2-Q8_0.gguf"]
+fn embeddinggemma_compact_int8_matches_truncated_golden() {
+    let path = env::var("FRIEDFLAXIA_EMBED_GEMMA_GGUF").expect("set FRIEDFLAXIA_EMBED_GEMMA_GGUF");
+    let file = fs::read(path).expect("read EmbeddingGemma GGUF");
+    let gguf = Gguf::parse_with_options(
+        &file,
+        ParseOptions {
+            skip_tokenizer: true,
+        },
+    )
+    .expect("parse EmbeddingGemma GGUF");
+
+    let compact = embed_text_compact(&gguf, &file, &TOKEN_IDS, 256).expect("compact forward");
+    assert_eq!(compact.dims, 256);
+    assert_eq!(compact.data.len(), 256);
+
+    let golden: Vec<f32> = GOLDEN
+        .chunks_exact(4)
+        .map(|bytes| f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        .collect();
+    let golden_truncated = matryoshka_truncate(&golden, 256);
+    let dequantized = dequantize_int8(&compact);
+
+    let dot: f32 = dequantized
+        .iter()
+        .zip(&golden_truncated)
+        .map(|(a, b)| a * b)
+        .sum();
+    let a_norm = dequantized
+        .iter()
+        .map(|value| value * value)
+        .sum::<f32>()
+        .sqrt();
+    let b_norm = golden_truncated
+        .iter()
+        .map(|value| value * value)
+        .sum::<f32>()
+        .sqrt();
+    let cosine = dot / (a_norm * b_norm);
+    println!("compact cosine={cosine}");
+    assert!(cosine > 0.99, "compact cosine {cosine} is too low");
 }
 
 /// Scaling check for the batched forward pass. The old per-token path streamed

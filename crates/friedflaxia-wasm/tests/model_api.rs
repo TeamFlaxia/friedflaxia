@@ -30,6 +30,7 @@ fn parses_a_supported_model_and_rejects_bad_input() {
     assert_eq!(engine.tensor_count(), 0);
     assert!(engine.encode("hello", true).is_err());
     assert!(engine.embed(&[]).is_err());
+    assert!(engine.embed_text_int8("hello", 256).is_err());
 
     let mut bad = minimal_gguf("gemma-embedding2");
     bad[..4].copy_from_slice(b"GGUX");
@@ -42,5 +43,6 @@ fn parses_a_supported_model_and_rejects_bad_input() {
 fn rejects_cross_model_calls() {
     let engine = Engine::new(minimal_gguf("plamo3")).expect("supported architecture");
     assert!(engine.embed(&[]).is_err());
+    assert!(engine.embed_text_int8("hello", 256).is_err());
     assert!(engine.decision(&[], &[], 0).is_err());
 }
