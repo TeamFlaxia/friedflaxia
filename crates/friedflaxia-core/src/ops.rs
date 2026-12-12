@@ -250,6 +250,17 @@ pub fn l2_normalize(values: &[f32]) -> Vec<f32> {
     values.iter().map(|value| value / norm).collect()
 }
 
+/// Matryoshka truncation: keep the first `dims` dimensions and re-normalize.
+///
+/// Returns an empty vector when `dims` is 0 or larger than the input; callers
+/// validate the dimension range before slicing.
+pub fn matryoshka_truncate(values: &[f32], dims: usize) -> Vec<f32> {
+    if dims == 0 || dims > values.len() {
+        return Vec::new();
+    }
+    l2_normalize(&values[..dims])
+}
+
 /// Mean-pool rows into one vector.
 pub fn mean_pool(rows: &[Vec<f32>]) -> Vec<f32> {
     if rows.is_empty() {
