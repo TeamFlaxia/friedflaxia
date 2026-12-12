@@ -8,8 +8,10 @@
 use super::ModelError;
 use crate::gguf::{Gguf, ModelConfig};
 use crate::ops::{
-    gelu_tanh, l2_normalize, rms_norm, rms_norm_batch, rope_neox_inplace, softmax_in_place,
+    gelu_tanh, l2_normalize, matryoshka_truncate, rms_norm, rms_norm_batch, rope_neox_inplace,
+    softmax_in_place,
 };
+use crate::quant::{Int8Embedding, quantize_int8};
 use crate::tensor::tensor;
 
 const DEFAULT_SLIDING_WINDOW: u32 = 1024;
@@ -99,6 +101,27 @@ fn required_u32(config: &ModelConfig<'_>, key: &str) -> Result<u32, ModelError> 
 /// `sentence_embedding` output of the ONNX conversion.
 pub fn embed_text(gguf: &Gguf, file: &[u8], token_ids: &[u32]) -> Result<Vec<f32>, ModelError> {
     embed_text_with_features(gguf, file, token_ids, &[], &[], &[])
+}
+
+/// Run the text encoder and return a Matryoshka-truncated int8 embedding.
+///
+/// `dims` is the target dimension (e.g. 256 for on-device ad ranking) and must
+/// be in `1..=n_embd_out`. The normalized f32 embedding is truncated first and
+/// re-normalized, then symmetrically quantized to int8.
+pub fn embed_text_compact(
+    gguf: &Gguf,
+    file: &[u8],
+    token_ids: &[u32],
+    dims: usize,
+) -> Result<Int8Embedding, ModelError> {
+    let embedding = embed_text(gguf, file, token_ids)?;
+    if dims == 0 || dims > embedding.len() {
+        return Err(ModelError::Shape(format!(
+            "compact embedding dims {dims} outside 1..={}",
+            embedding.len()
+        )));
+    }
+    Ok(quantize_int8(&matryoshka_truncate(&embedding, dims)))
 }
 
 /// Run the encoder over a sequence that contains image, video and audio soft
